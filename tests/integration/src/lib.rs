@@ -240,6 +240,17 @@ impl ComponentInvoker for TestInvoker {
         }
     }
 
+    /// Synthetic payloads are never released by this invoker, so a handle can
+    /// reach any number of consumers without being shared.
+    fn share_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
+        _consumers: std::num::NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        Ok(())
+    }
+
     async fn invoke_init(
         &self,
         _instance: &mut ComponentInstance,
@@ -471,7 +482,8 @@ pub mod real_wasm {
     use torvyn_reactor::handle::ReactorHandle;
     use torvyn_resources::DefaultResourceManager;
     use torvyn_types::{
-        BackpressureSignal, ComponentId, FlowId, FlowState, NoopEventSink, ProcessError,
+        BackpressureSignal, BufferHandle, ComponentId, FlowId, FlowState, NoopEventSink,
+        ProcessError,
     };
 
     /// Spawn a real [`ReactorCoordinator`] with the supplied invoker and
@@ -645,6 +657,104 @@ pub mod real_wasm {
             self.inner
                 .invoke_push(instance, component_id, element)
                 .await
+        }
+
+        fn share_payload(
+            &self,
+            producer: &ComponentInstance,
+            payload: BufferHandle,
+            consumers: std::num::NonZeroU32,
+        ) -> Result<(), ProcessError> {
+            self.inner.share_payload(producer, payload, consumers)
+        }
+
+        async fn invoke_init(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+            config: &str,
+        ) -> Result<(), ProcessError> {
+            self.inner.invoke_init(instance, component_id, config).await
+        }
+
+        async fn invoke_teardown(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+        ) {
+            self.inner.invoke_teardown(instance, component_id).await
+        }
+    }
+
+    /// `ComponentInvoker` wrapper that records which component received
+    /// each pushed element, before delegating to a wrapped
+    /// [`WasmtimeInvoker`].
+    ///
+    /// [`RecordingInvoker`] watches one sink. A fanned-out flow has several,
+    /// and what matters is that each of them received everything, so this
+    /// records `(sink, sequence)` for every push at every sink. Like
+    /// [`RecordingInvoker`], it is otherwise transparent — including
+    /// [`ComponentInvoker::share_payload`], which a wrapper that failed to
+    /// forward would turn into an early free on every fan-out.
+    pub struct EverySinkRecordingInvoker {
+        inner: WasmtimeInvoker,
+        pushes: Arc<Mutex<Vec<(ComponentId, u64)>>>,
+    }
+
+    impl EverySinkRecordingInvoker {
+        /// Create a recorder that appends `(sink, sequence)` to `pushes` for
+        /// every element any sink receives.
+        pub fn new(pushes: Arc<Mutex<Vec<(ComponentId, u64)>>>) -> Self {
+            Self {
+                inner: WasmtimeInvoker::new(),
+                pushes,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ComponentInvoker for EverySinkRecordingInvoker {
+        async fn invoke_pull(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+        ) -> Result<Option<OutputElement>, ProcessError> {
+            self.inner.invoke_pull(instance, component_id).await
+        }
+
+        async fn invoke_process(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+            element: StreamElement,
+        ) -> Result<ProcessResult, ProcessError> {
+            self.inner
+                .invoke_process(instance, component_id, element)
+                .await
+        }
+
+        async fn invoke_push(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+            element: StreamElement,
+        ) -> Result<BackpressureSignal, ProcessError> {
+            self.pushes
+                .lock()
+                .expect("pushes mutex")
+                .push((component_id, element.meta.sequence));
+            self.inner
+                .invoke_push(instance, component_id, element)
+                .await
+        }
+
+        fn share_payload(
+            &self,
+            producer: &ComponentInstance,
+            payload: BufferHandle,
+            consumers: std::num::NonZeroU32,
+        ) -> Result<(), ProcessError> {
+            self.inner.share_payload(producer, payload, consumers)
         }
 
         async fn invoke_init(

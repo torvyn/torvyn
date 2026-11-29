@@ -20,12 +20,14 @@
 //!
 //! This module is gated behind the `wasmtime-backend` feature flag.
 
+use std::num::NonZeroU32;
+
 use async_trait::async_trait;
 use wasmtime::component::Resource;
 use wasmtime::Trap;
 
 use torvyn_resources::OwnerId;
-use torvyn_types::{BackpressureSignal, ComponentId, ElementMeta, ProcessError};
+use torvyn_types::{BackpressureSignal, BufferHandle, ComponentId, ElementMeta, ProcessError};
 
 use crate::host_state::{HostBuffer, HostState};
 use crate::traits::ComponentInvoker;
@@ -268,11 +270,12 @@ impl WasmtimeInvoker {
     /// it, and the buffer is owned by the host rather than by any
     /// component, so component-keyed cleanup cannot see it either.
     ///
-    /// # Preconditions
-    /// The runtime delivers each element to exactly one consumer, so the
-    /// buffer is dead once the call returns. Broadcast fan-out — the same
-    /// buffer handed to several consumers — would need reference counting
-    /// before this is called.
+    /// For an element delivered to several consumers, the reactor has already
+    /// recorded the buffer's holder count through
+    /// [`ComponentInvoker::share_payload`]. The release here then retires
+    /// this consumer's hold, and only the last consumer's release returns the
+    /// buffer to the pool — so a fan-out branch that finishes first cannot
+    /// free a buffer another branch has yet to read.
     ///
     /// # HOT PATH — called once per element per stage.
     fn reclaim_input_element(
@@ -446,6 +449,42 @@ impl ComponentInvoker for WasmtimeInvoker {
             Ok(s) => Ok(Self::convert_backpressure_signal(s)),
             Err(e) => Err(Self::convert_wit_process_error(e)),
         }
+    }
+
+    /// Record the emitted buffer's holder count in the resource manager.
+    ///
+    /// By the time the reactor delivers an element, `convert_output_element`
+    /// has transferred its buffer to [`OwnerId::Host`], and each consumer's
+    /// call releases it as the host when it returns. The holder count is what
+    /// makes those releases free it once, on the last.
+    ///
+    /// Every store in a flow shares the host's single resource manager, so
+    /// the producer's store reaches the same table the consumers release into.
+    ///
+    /// # WARM PATH — once per element emitted into a fan-out.
+    fn share_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+        consumers: NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        let component_id = producer.component_id();
+        let ComponentInstanceInner::Wasmtime(state) = &producer.inner else {
+            return Err(ProcessError::Internal(
+                "WasmtimeInvoker called with non-Wasmtime instance".into(),
+            ));
+        };
+        state
+            .store
+            .data()
+            .resources
+            .share(payload, OwnerId::Host, consumers)
+            .map_err(|e| {
+                ProcessError::Internal(format!(
+                    "Component {component_id}: could not share its output with \
+                     {consumers} consumers: {e}"
+                ))
+            })
     }
 
     /// # COLD PATH

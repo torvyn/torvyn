@@ -1207,7 +1207,7 @@ After the batch, `tokio::task::yield_now().await` suspends the flow driver, allo
 
 **Intra-flow fairness** (demand-driven scheduling):
 
-Within a flow, the scheduler uses a **consumer-first demand-driven** policy. For multi-branch topologies (fan-out, fan-in), branches with demand (downstream has capacity) are served first. This naturally prevents queue buildup.
+Within a flow, the scheduler uses a **consumer-first demand-driven** policy: a stage with input to consume runs before a source is pulled, which naturally prevents queue buildup. In multi-branch topologies, a stage that fans out runs only when every branch it feeds has room, since each branch receives every element. Where branches fan in, a stage with several inputs takes them in rotation, and competing sources are pulled in rotation, so no branch starves another.
 
 **Scheduling policy configuration:**
 ```toml

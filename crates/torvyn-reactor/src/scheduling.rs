@@ -2,6 +2,20 @@
 //!
 //! Per Doc 04 §3: the scheduler determines which component runs next
 //! within a flow. The default [`DemandDrivenPolicy`] is consumer-first.
+//!
+//! # Multi-branch topologies
+//! A flow is a DAG, so a stage may feed several streams (fan-out) or read
+//! from several (fan-in):
+//!
+//! - **Fan-out.** A stage's output is delivered to every stream it feeds, so
+//!   it may run only when every one of those streams can accept an element.
+//!   This is Doc 04 §4.3's `MinAcrossAll` demand: the producer runs at the
+//!   pace of its slowest branch, and no branch's queue is ever overrun.
+//! - **Fan-in.** A stage reading several streams takes from them in rotation,
+//!   and sources competing for the same scheduling slot are pulled in
+//!   rotation too. Without rotation the first ready input would always win,
+//!   and an input whose producer never runs dry would starve the others
+//!   indefinitely.
 
 use torvyn_types::{ComponentId, ComponentRole, StreamId};
 
@@ -53,6 +67,11 @@ pub enum StageAction {
 /// Given the current stream states and topology, select the next stage
 /// to execute or return `None` if no stage is ready.
 ///
+/// Selection takes `&mut self` because a fair policy remembers what it chose
+/// last: rotating among a stage's inputs, or among competing sources, needs
+/// a cursor that advances with each decision. The policy is owned by the
+/// single task driving its flow, so this costs no synchronisation.
+///
 /// # HOT PATH — called per scheduling cycle.
 pub trait SchedulingPolicy: Send + Sync {
     /// Select the next stage to execute.
@@ -60,7 +79,7 @@ pub trait SchedulingPolicy: Send + Sync {
     /// Returns `None` if no stage is currently ready (all queues empty
     /// and/or all stages are backpressured).
     fn next_ready_stage(
-        &self,
+        &mut self,
         topology: &FlowTopology,
         streams: &[StreamState],
         stream_index: &StreamIndex,
@@ -118,109 +137,155 @@ impl StreamIndex {
 /// Default consumer-first scheduling policy.
 ///
 /// Per Doc 04 §3.2: walks from sinks upstream. Executes the deepest
-/// consumer that has input, or the shallowest source that has demand.
+/// consumer that has input, or a source whose output has room.
 /// This naturally drains queues and prevents unnecessary buffering.
-pub struct DemandDrivenPolicy;
+///
+/// # Readiness
+/// - A **sink** is ready when any of its input streams holds an element.
+/// - A **processor** (and a filter or router, which the driver executes the
+///   same way) is ready when any input holds an element *and every* output
+///   stream can accept one — its output is delivered to all of them.
+/// - A **source** is ready when every output stream can accept an element.
+///
+/// A stage that feeds no stream is never ready: there would be nowhere to
+/// put what it produced. Topology validation rejects such stages, so this is
+/// a guard, not a code path.
+///
+/// # Fairness
+/// A stage with several ready inputs takes them in rotation, and when more
+/// than one source is ready they are pulled in rotation, so no branch of a
+/// fan-in waits on another for longer than one element per competitor.
+///
+/// # Cost
+/// The consumer-first stage order is computed once, by [`Self::new`]. The
+/// per-decision walk allocates nothing.
+#[derive(Clone, Debug)]
+pub struct DemandDrivenPolicy {
+    /// Every non-source stage, deepest first (reverse topological order).
+    consumers: Vec<usize>,
+    /// Every source stage, in topological order.
+    sources: Vec<usize>,
+    /// For each stage, the position in its input list at which the next scan
+    /// starts. Advanced past whichever input the stage last consumed.
+    next_input: Vec<usize>,
+    /// The position in `sources` at which the next scan starts.
+    next_source: usize,
+}
+
+impl DemandDrivenPolicy {
+    /// Build the policy for `topology`.
+    ///
+    /// # Preconditions
+    /// `topology` has passed [`FlowTopology::validate`], and every later call
+    /// to [`SchedulingPolicy::next_ready_stage`] passes this same topology.
+    ///
+    /// # COLD PATH — called once per flow.
+    pub fn new(topology: &FlowTopology) -> Self {
+        let order = topology.topological_order();
+        let is_source = |&stage: &usize| topology.stages[stage].role == ComponentRole::Source;
+
+        Self {
+            consumers: order
+                .iter()
+                .rev()
+                .copied()
+                .filter(|s| !is_source(s))
+                .collect(),
+            sources: order.iter().copied().filter(is_source).collect(),
+            next_input: vec![0; topology.stages.len()],
+            next_source: 0,
+        }
+    }
+
+    /// Whether a stage feeding `outputs` may emit an element now.
+    ///
+    /// # HOT PATH
+    #[inline]
+    fn outputs_can_accept(outputs: &[usize], streams: &[StreamState]) -> bool {
+        !outputs.is_empty() && outputs.iter().all(|&si| streams[si].producer_can_produce())
+    }
+
+    /// The input `stage` should consume next, if any holds an element.
+    ///
+    /// Scans `inputs` starting where the previous choice left off, and moves
+    /// the cursor past whatever it returns.
+    ///
+    /// # HOT PATH
+    #[inline]
+    fn take_input(
+        &mut self,
+        stage: usize,
+        inputs: &[usize],
+        streams: &[StreamState],
+    ) -> Option<usize> {
+        let count = inputs.len();
+        let start = self.next_input[stage];
+        (0..count)
+            .map(|offset| (start + offset) % count)
+            .find(|&position| streams[inputs[position]].consumer_has_input())
+            .map(|position| {
+                self.next_input[stage] = (position + 1) % count;
+                inputs[position]
+            })
+    }
+}
 
 impl SchedulingPolicy for DemandDrivenPolicy {
     /// # HOT PATH — called per scheduling decision.
     ///
     /// Algorithm:
-    /// 1. Walk stages in reverse topological order (consumers first).
-    /// 2. For each stage, check if it has input available AND output capacity.
-    /// 3. Return the first ready stage found.
-    /// 4. If no processor/sink is ready, check sources that have demand.
+    /// 1. Walk the non-source stages deepest first, and return the first
+    ///    that has input and, if it emits, room in every output.
+    /// 2. Otherwise, starting after the source chosen last, return the
+    ///    first source with room in every output.
     fn next_ready_stage(
-        &self,
+        &mut self,
         topology: &FlowTopology,
         streams: &[StreamState],
         stream_index: &StreamIndex,
     ) -> Option<StageExecution> {
-        let topo_order = topology.topological_order();
+        debug_assert_eq!(
+            self.next_input.len(),
+            topology.stages.len(),
+            "DemandDrivenPolicy was built for a different topology"
+        );
 
-        // Walk in reverse order (consumers first).
-        for &stage_idx in topo_order.iter().rev() {
+        // 1. Consumers, deepest first.
+        for position in 0..self.consumers.len() {
+            let stage_idx = self.consumers[position];
             let stage = &topology.stages[stage_idx];
+            let emits = stage.role != ComponentRole::Sink;
 
-            match stage.role {
-                ComponentRole::Sink => {
-                    // Sink is ready if any input stream has elements.
-                    for &si in &stream_index.inputs[stage_idx] {
-                        if streams[si].consumer_has_input() {
-                            return Some(StageExecution {
-                                component_id: stage.component_id,
-                                stage_index: stage_idx,
-                                action: StageAction::PushToSink {
-                                    input_stream: streams[si].id,
-                                },
-                            });
-                        }
-                    }
-                }
-                ComponentRole::Processor | ComponentRole::Filter => {
-                    // Processor is ready if it has input AND its output
-                    // stream has capacity (demand > 0 and not full).
-                    let has_input = stream_index.inputs[stage_idx]
-                        .iter()
-                        .any(|&si| streams[si].consumer_has_input());
+            if emits && !Self::outputs_can_accept(&stream_index.outputs[stage_idx], streams) {
+                continue;
+            }
 
-                    let has_output_capacity = stream_index.outputs[stage_idx]
-                        .iter()
-                        .all(|&si| streams[si].producer_can_produce());
+            if let Some(si) = self.take_input(stage_idx, &stream_index.inputs[stage_idx], streams) {
+                let input_stream = streams[si].id;
+                return Some(StageExecution {
+                    component_id: stage.component_id,
+                    stage_index: stage_idx,
+                    action: if emits {
+                        StageAction::ProcessElement { input_stream }
+                    } else {
+                        StageAction::PushToSink { input_stream }
+                    },
+                });
+            }
+        }
 
-                    // For filters, they consume but may not produce.
-                    // We still need output capacity check for the case they do produce.
-                    if has_input && (has_output_capacity || stage.role == ComponentRole::Filter) {
-                        for &si in &stream_index.inputs[stage_idx] {
-                            if streams[si].consumer_has_input() {
-                                return Some(StageExecution {
-                                    component_id: stage.component_id,
-                                    stage_index: stage_idx,
-                                    action: StageAction::ProcessElement {
-                                        input_stream: streams[si].id,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                }
-                ComponentRole::Source => {
-                    // Source is ready if downstream stream has capacity.
-                    let can_produce = stream_index.outputs[stage_idx]
-                        .iter()
-                        .any(|&si| streams[si].producer_can_produce());
-
-                    if can_produce {
-                        return Some(StageExecution {
-                            component_id: stage.component_id,
-                            stage_index: stage_idx,
-                            action: StageAction::PullFromSource,
-                        });
-                    }
-                }
-                ComponentRole::Router => {
-                    // Router behaves like a processor with multiple outputs.
-                    let has_input = stream_index.inputs[stage_idx]
-                        .iter()
-                        .any(|&si| streams[si].consumer_has_input());
-                    let has_output_capacity = stream_index.outputs[stage_idx]
-                        .iter()
-                        .any(|&si| streams[si].producer_can_produce());
-
-                    if has_input && has_output_capacity {
-                        for &si in &stream_index.inputs[stage_idx] {
-                            if streams[si].consumer_has_input() {
-                                return Some(StageExecution {
-                                    component_id: stage.component_id,
-                                    stage_index: stage_idx,
-                                    action: StageAction::ProcessElement {
-                                        input_stream: streams[si].id,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                }
+        // 2. Sources, in rotation.
+        let count = self.sources.len();
+        for offset in 0..count {
+            let position = (self.next_source + offset) % count;
+            let stage_idx = self.sources[position];
+            if Self::outputs_can_accept(&stream_index.outputs[stage_idx], streams) {
+                self.next_source = (position + 1) % count;
+                return Some(StageExecution {
+                    component_id: topology.stages[stage_idx].component_id,
+                    stage_index: stage_idx,
+                    action: StageAction::PullFromSource,
+                });
             }
         }
 
@@ -297,7 +362,7 @@ mod tests {
         };
         let streams = make_streams_for_linear(&topo);
         let index = StreamIndex::build(&topo, &streams);
-        let policy = DemandDrivenPolicy;
+        let mut policy = DemandDrivenPolicy::new(&topo);
 
         let result = policy.next_ready_stage(&topo, &streams, &index);
         assert!(result.is_some());
@@ -328,7 +393,7 @@ mod tests {
         streams[0].queue.push(elem);
 
         let index = StreamIndex::build(&topo, &streams);
-        let policy = DemandDrivenPolicy;
+        let mut policy = DemandDrivenPolicy::new(&topo);
 
         let result = policy.next_ready_stage(&topo, &streams, &index);
         assert!(result.is_some());
@@ -365,7 +430,7 @@ mod tests {
         streams[0].demand = 0; // No more demand
 
         let index = StreamIndex::build(&topo, &streams);
-        let policy = DemandDrivenPolicy;
+        let mut policy = DemandDrivenPolicy::new(&topo);
 
         // Sink has input, so it should be selected.
         let result = policy.next_ready_stage(&topo, &streams, &index);
@@ -395,7 +460,7 @@ mod tests {
         };
         let streams = make_streams_for_linear(&topo);
         let index = StreamIndex::build(&topo, &streams);
-        let policy = DemandDrivenPolicy;
+        let mut policy = DemandDrivenPolicy::new(&topo);
 
         // With empty queues, only the source should be ready.
         let result = policy.next_ready_stage(&topo, &streams, &index);
@@ -403,5 +468,234 @@ mod tests {
         let exec = result.unwrap();
         assert_eq!(exec.component_id, ComponentId::new(1));
         assert!(matches!(exec.action, StageAction::PullFromSource));
+    }
+
+    // --- Multi-branch topologies ---
+
+    fn stage(id: u64, role: ComponentRole) -> StageDefinition {
+        StageDefinition {
+            component_id: ComponentId::new(id),
+            role,
+            fuel_budget: None,
+            config: String::new(),
+        }
+    }
+
+    fn connect(from_stage: usize, to_stage: usize) -> StreamConnection {
+        StreamConnection {
+            from_stage,
+            to_stage,
+            config: StreamConfig::default(),
+        }
+    }
+
+    fn element(sequence: u64) -> crate::stream::StreamElementRef {
+        crate::stream::StreamElementRef {
+            sequence,
+            origin_sequence: sequence,
+            buffer_handle: torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(
+                sequence as u32,
+                0,
+            )),
+            meta: torvyn_types::ElementMeta::new(sequence, 0, String::new()),
+            enqueued_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Fill a stream to capacity, so its producer may not emit into it.
+    fn fill(stream: &mut StreamState) {
+        let mut sequence = 0;
+        while !stream.queue.is_full() {
+            let _ = stream.queue.push(element(sequence));
+            sequence += 1;
+        }
+    }
+
+    #[test]
+    fn a_fanned_out_source_waits_for_its_slowest_branch() {
+        // A source is delivered to every stream it feeds, so a branch with no
+        // demand left holds it back. It used to be scheduled when *any*
+        // branch had room, and then emitted into the first branch whatever
+        // that branch's state.
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2), sink(3)],
+            connections: vec![connect(0, 1), connect(0, 2)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        // Neither sink has input. The second branch has room; the first has
+        // spent its demand.
+        streams[0].demand = 0;
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        assert_eq!(
+            policy.next_ready_stage(&topo, &streams, &index),
+            None,
+            "a source with a branch out of demand must not be pulled"
+        );
+
+        // The same holds for a branch under backpressure.
+        streams[0].demand = 64;
+        assert!(streams[1].backpressure.try_activate());
+        assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+    }
+
+    #[test]
+    fn a_source_runs_once_every_branch_has_room() {
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2), sink(3)],
+            connections: vec![connect(0, 1), connect(0, 2)],
+        };
+        let streams = make_streams_for_linear(&topo);
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+        assert_eq!(exec.component_id, ComponentId::new(1));
+        assert_eq!(exec.action, StageAction::PullFromSource);
+    }
+
+    #[test]
+    fn a_processor_with_a_full_output_is_not_scheduled() {
+        let topo = FlowTopology {
+            stages: vec![source(1), processor(2), sink(3), sink(4)],
+            connections: vec![connect(0, 1), connect(1, 2), connect(1, 3)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        // The processor has input, and its first output has room, but its
+        // second is full. The source has no room either, so nothing may run.
+        let _ = streams[0].queue.push(element(0));
+        streams[0].demand = 0;
+        fill(&mut streams[2]);
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        // Sink 4 is the one stage with work to do.
+        let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+        assert_eq!(exec.component_id, ComponentId::new(4));
+
+        // Without it, nothing is ready: the processor must wait.
+        streams[2].queue.drain_all();
+        streams[2].demand = 0;
+        assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+    }
+
+    #[test]
+    fn a_filter_needs_room_in_its_output_like_any_stage_that_emits() {
+        // A filter may emit, so it was wrong to schedule it into a full
+        // output on the grounds that it might not: if it did emit, the
+        // element had nowhere to go.
+        let topo = FlowTopology {
+            stages: vec![source(1), stage(2, ComponentRole::Filter), sink(3)],
+            connections: vec![connect(0, 1), connect(1, 2)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        // The filter has input; its output has no demand; the source has no
+        // room. Nothing may run.
+        let _ = streams[0].queue.push(element(0));
+        streams[0].demand = 0;
+        streams[1].demand = 0;
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+    }
+
+    #[test]
+    fn a_stage_that_feeds_nothing_is_never_scheduled() {
+        // Validation rejects such a stage. Should one reach the scheduler,
+        // "every output has room" is vacuously true of no outputs, and the
+        // source would be pulled forever with nowhere to put its elements.
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2), source(3)],
+            connections: vec![connect(0, 1)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        streams[0].demand = 0;
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+    }
+
+    #[test]
+    fn a_sink_reading_two_streams_takes_them_in_turn() {
+        let topo = FlowTopology {
+            stages: vec![source(1), source(2), sink(3)],
+            connections: vec![connect(0, 2), connect(1, 2)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        for sequence in 0..4 {
+            let _ = streams[0].queue.push(element(sequence));
+            let _ = streams[1].queue.push(element(sequence));
+        }
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        let mut taken = Vec::new();
+        for _ in 0..4 {
+            let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+            let StageAction::PushToSink { input_stream } = exec.action else {
+                panic!("expected the sink, got {exec:?}");
+            };
+            let si = input_stream.as_u64() as usize;
+            let _ = streams[si].queue.pop();
+            taken.push(si);
+        }
+        // Both inputs always hold an element, so a policy that preferred the
+        // first would take [0, 0, 0, 0].
+        assert_eq!(taken, vec![0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn a_rotation_skips_an_input_with_nothing_to_take() {
+        let topo = FlowTopology {
+            stages: vec![source(1), source(2), source(3), sink(4)],
+            connections: vec![connect(0, 3), connect(1, 3), connect(2, 3)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        let _ = streams[0].queue.push(element(0));
+        let _ = streams[2].queue.push(element(1));
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        let mut taken = Vec::new();
+        while let Some(exec) = policy.next_ready_stage(&topo, &streams, &index) {
+            match exec.action {
+                StageAction::PushToSink { input_stream } => {
+                    let si = input_stream.as_u64() as usize;
+                    let _ = streams[si].queue.pop();
+                    taken.push(si);
+                }
+                // Once the inputs are drained the sources become ready.
+                StageAction::PullFromSource => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(taken, vec![0, 2]);
+    }
+
+    #[test]
+    fn competing_sources_are_pulled_in_rotation() {
+        let topo = FlowTopology {
+            stages: vec![source(1), source(2), source(3), sink(4)],
+            connections: vec![connect(0, 3), connect(1, 3), connect(2, 3)],
+        };
+        let streams = make_streams_for_linear(&topo);
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        // Queues are never filled here, so every source is ready every time;
+        // a policy that preferred one would pull it six times running.
+        let pulled: Vec<u64> = (0..6)
+            .map(|_| {
+                policy
+                    .next_ready_stage(&topo, &streams, &index)
+                    .unwrap()
+                    .component_id
+                    .as_u64()
+            })
+            .collect();
+        assert_eq!(pulled, vec![1, 2, 3, 1, 2, 3]);
     }
 }

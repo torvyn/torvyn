@@ -634,6 +634,163 @@ fn a_manifest_resource_limit_binds_the_component() {
         .success();
 }
 
+/// A fanned-out flow delivers every element to every branch, and a fanned-in
+/// flow delivers every element from every source — through the commands a
+/// user runs, on the project `torvyn init` scaffolds.
+///
+/// Fan-out is the defect this pins. Adding a second sink fed by the same
+/// output passed `check` and `link`, and `run` reported `Completed` with
+/// `Errors: 0` — and the second sink printed nothing, because the runtime
+/// delivered each element to the first of a stage's streams only. Fan-in had
+/// the opposite fault: the first ready source always won, so the second was
+/// not pulled until the first ran dry.
+///
+/// Both variants reuse one build, since only the manifest changes.
+#[test]
+fn branching_flows_deliver_every_element_on_every_branch() {
+    let workspace = TempDir::new().expect("temp workspace");
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["init", "branches", "--template", "full-pipeline"])
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+    let project = workspace.path().join("branches");
+    let manifest_path = project.join("Torvyn.toml");
+    let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["build"])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+
+    // The control: what the unmodified template prints, once per element.
+    let control = printed_messages(&project);
+    assert!(
+        !control.is_empty(),
+        "the scaffolded pipeline printed nothing"
+    );
+
+    let transform_node = "[flow.main.nodes.transform]";
+    let grant = "[security.grants.sink]\ncapabilities = [\"stdio:stdout\"]";
+    let to_sink = "[[flow.main.edges]]\nfrom = { node = \"transform\", port = \"output\" }";
+    for marker in [transform_node, grant, to_sink] {
+        assert!(
+            manifest.contains(marker),
+            "the template no longer contains what this test edits ({marker:?}):\n{manifest}"
+        );
+    }
+
+    // Fan-out: a second sink, `audit`, fed by the same transform output and
+    // granted the same stdout.
+    let fanned_out = manifest
+        .replace(
+            transform_node,
+            &format!(
+                "[flow.main.nodes.audit]\ncomponent = \"sink\"\n\
+                 interface = \"torvyn:streaming/sink\"\n\n{transform_node}"
+            ),
+        )
+        .replace(
+            to_sink,
+            &format!(
+                "[[flow.main.edges]]\nfrom = {{ node = \"transform\", port = \"output\" }}\n\
+                 to = {{ node = \"audit\", port = \"input\" }}\n\n{to_sink}"
+            ),
+        )
+        .replace(
+            grant,
+            &format!("{grant}\n\n[security.grants.audit]\ncapabilities = [\"stdio:stdout\"]"),
+        );
+    std::fs::write(&manifest_path, &fanned_out).expect("write manifest");
+    for command in ["check", "link"] {
+        Command::cargo_bin("torvyn")
+            .unwrap()
+            .args([command])
+            .current_dir(&project)
+            .assert()
+            .success();
+    }
+    assert_each_printed_twice_in_step(&control, &printed_messages(&project), "fan-out");
+
+    // Fan-in: a second source, `second`, feeding the same transform. Each
+    // source produces the template's messages, so each prints twice — and in
+    // turn, because neither source may starve the other.
+    let fanned_in = manifest
+        .replace(
+            transform_node,
+            &format!(
+                "[flow.main.nodes.second]\ncomponent = \"source\"\n\
+                 interface = \"torvyn:streaming/source\"\n\n{transform_node}"
+            ),
+        )
+        .replace(
+            to_sink,
+            &format!(
+                "[[flow.main.edges]]\nfrom = {{ node = \"second\", port = \"output\" }}\n\
+                 to = {{ node = \"transform\", port = \"input\" }}\n\n{to_sink}"
+            ),
+        );
+    std::fs::write(&manifest_path, &fanned_in).expect("write manifest");
+    for command in ["check", "link"] {
+        Command::cargo_bin("torvyn")
+            .unwrap()
+            .args([command])
+            .current_dir(&project)
+            .assert()
+            .success();
+    }
+    assert_each_printed_twice_in_step(&control, &printed_messages(&project), "fan-in");
+}
+
+/// Run the project and return the messages its sinks printed, in order.
+///
+/// Also asserts the run was clean: a branch that failed must not pass as a
+/// branch that printed less.
+fn printed_messages(project: &std::path::Path) -> Vec<String> {
+    let run = Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["run"])
+        .current_dir(project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&run.get_output().stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr).into_owned();
+    assert!(
+        (stderr.contains("Errors:  0") || stderr.contains("Errors: 0"))
+            && stderr.contains("Completed"),
+        "the run did not complete cleanly:\n{stderr}"
+    );
+    stdout
+        .lines()
+        .filter(|line| line.contains("HELLO, TORVYN!"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Each message of `control` must have been printed exactly twice, and the
+/// two copies of each must be adjacent: the branches advance together.
+fn assert_each_printed_twice_in_step(control: &[String], printed: &[String], shape: &str) {
+    assert_eq!(
+        printed.len(),
+        2 * control.len(),
+        "{shape}: expected every one of the {} messages twice, got {} lines",
+        control.len(),
+        printed.len()
+    );
+    for (k, message) in control.iter().enumerate() {
+        assert_eq!(
+            [&printed[2 * k], &printed[2 * k + 1]],
+            [message, message],
+            "{shape}: message {k} was not printed twice in step"
+        );
+    }
+}
+
 /// `torvyn link` is a static check: it needs the manifest, not compiled Wasm.
 /// It used to fail on every project with "invalid type: map, expected a string
 /// in `edges.from`", because it parsed the manifest with a private schema that

@@ -155,7 +155,7 @@ graph TD
 
     subgraph FanIn["Fan-In: Multiple Producers → One Consumer"]
         direction LR
-        PA["Producer A"] -->|"Stream A<br/><small>independent demand</small>"| Merge["Consumer<br/><small>merge policy:<br/>equal or priority</small>"]
+        PA["Producer A"] -->|"Stream A<br/><small>independent demand</small>"| Merge["Consumer<br/><small>takes its inputs<br/>in rotation</small>"]
         PB["Producer B"] -->|"Stream B<br/><small>independent demand</small>"| Merge
     end
 
@@ -167,9 +167,11 @@ graph TD
     style Merge fill:#7C3AED,stroke:#6D28D9,color:#fff
 ```
 
-For fan-out topologies (one producer, multiple consumers), the producer's effective demand is the minimum across all downstream streams by default. This ensures the producer does not outrun the slowest consumer. An alternative `IndependentPerBranch` mode allows faster consumers to pull ahead.
+For fan-out topologies (one producer, multiple consumers), every element the producer emits is delivered to every downstream stream, so the producer runs only when all of them can accept an element: its effective demand is the minimum across its branches. The slowest branch sets the pace, and no branch's queue is ever overrun. A branch cannot pull ahead of the others by more than its queue depth. (A mode in which faster branches pull ahead independently is not implemented.)
 
-For fan-in topologies (multiple producers, one consumer), each upstream stream maintains independent demand. The consumer grants demand based on its merge policy (equal allocation across branches or priority-based).
+A source feeding several streams is congested while any of them is. It receives one `pause` when the first of its streams becomes congested and one `ready` when the last drains, rather than a signal per stream.
+
+For fan-in topologies (multiple producers, one consumer), each upstream stream maintains independent demand. A consumer with several inputs takes them in rotation, and when more than one source is ready to be pulled they are pulled in rotation too, so no branch waits on another for more than one element per competitor. Priority-based merging is not implemented.
 
 ## Configuring Backpressure Policies
 

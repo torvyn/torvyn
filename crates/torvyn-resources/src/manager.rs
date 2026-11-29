@@ -8,6 +8,7 @@
 //! synchronized.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -145,6 +146,7 @@ impl DefaultResourceManager {
             state: ResourceState::Owned,
             owner,
             borrow_count: 0,
+            extra_holders: 0,
             buffer_ptr: ptr,
             alloc_size,
             payload_capacity: actual_capacity,
@@ -196,13 +198,24 @@ impl DefaultResourceManager {
 
     /// Release a buffer back to the pool or deallocate it.
     ///
+    /// For a buffer [shared](Self::share) by several holders, each call
+    /// releases one holder's reference: the buffer stays live, readable, and
+    /// owned by `caller` until the last holder releases it, and only that call
+    /// returns it to the pool.
+    ///
     /// # WARM PATH
     pub fn release(&self, handle: BufferHandle, caller: OwnerId) -> error::Result<()> {
         let mut inner = self.inner.lock();
         let entry = inner.table.get_mut(handle)?;
 
-        // Validate ownership and state
-        ownership::release_to_pool(handle, entry, caller)?;
+        // Validate ownership and state, and retire the caller's hold.
+        if let ownership::Release::Retained { .. } =
+            ownership::release_to_pool(handle, entry, caller)?
+        {
+            // Another holder has yet to read it. Its allocation, budget, and
+            // index entries all stay until that holder releases it too.
+            return Ok(());
+        }
 
         // Extract info for cleanup (before removing from table)
         let ptr = entry.buffer_ptr;
@@ -238,6 +251,43 @@ impl DefaultResourceManager {
         }
 
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Sharing
+    // -----------------------------------------------------------------------
+
+    /// Record that a buffer is held by `holders` holders, each of which will
+    /// [release](Self::release) it independently.
+    ///
+    /// This is how one buffer reaches several consumers without being copied
+    /// per consumer. A stage whose output feeds more than one stream hands the
+    /// same buffer to each of them; every consumer reads it through its own
+    /// borrow and releases it when its call returns. Without a holder count
+    /// the first of those releases would free the buffer while the others had
+    /// yet to read it.
+    ///
+    /// The buffer keeps its owner and state. While shared it cannot be
+    /// transferred, written, or relabelled — every holder must read the same
+    /// bytes — and it cannot be shared again.
+    ///
+    /// # Errors
+    /// - [`ResourceError::NotOwner`](torvyn_types::ResourceError::NotOwner) if
+    ///   `caller` does not own the buffer.
+    /// - [`ResourceError::SharedBuffer`](torvyn_types::ResourceError::SharedBuffer)
+    ///   if the buffer is already shared.
+    /// - A handle error if the buffer is stale, pooled, or in transit.
+    ///
+    /// # WARM PATH — once per element delivered to more than one stream.
+    pub fn share(
+        &self,
+        handle: BufferHandle,
+        caller: OwnerId,
+        holders: NonZeroU32,
+    ) -> error::Result<()> {
+        let mut inner = self.inner.lock();
+        let entry = inner.table.get_mut(handle)?;
+        ownership::share(handle, entry, caller, holders)
     }
 
     // -----------------------------------------------------------------------
@@ -394,6 +444,11 @@ impl DefaultResourceManager {
             return Err(error::borrows_outstanding(handle, entry.borrow_count));
         }
 
+        // Every holder of a shared buffer must read the same bytes.
+        if entry.is_shared() {
+            return Err(error::shared_buffer(handle, entry.holders()));
+        }
+
         // Validate bounds
         let end = offset as u64 + data.len() as u64;
         if end > entry.payload_capacity as u64 {
@@ -455,6 +510,11 @@ impl DefaultResourceManager {
             ));
         }
 
+        // The content type is part of what every holder reads.
+        if entry.is_shared() {
+            return Err(error::shared_buffer(handle, entry.holders()));
+        }
+
         entry.content_type = ContentType::from_str(content_type);
         Ok(())
     }
@@ -492,6 +552,7 @@ impl DefaultResourceManager {
             state: entry.state,
             owner: entry.owner,
             borrow_count: entry.borrow_count,
+            holders: entry.holders(),
             payload_capacity: entry.payload_capacity,
             payload_len: entry.payload_len,
             pool_tier: entry.pool_tier,
@@ -707,6 +768,9 @@ pub struct ResourceInspection {
     pub owner: OwnerId,
     /// Number of outstanding borrows.
     pub borrow_count: u32,
+    /// How many holders must release the buffer before it returns to the
+    /// pool: 1 unless it has been [shared](DefaultResourceManager::share).
+    pub holders: u32,
     /// Payload capacity in bytes.
     pub payload_capacity: u32,
     /// Current payload length.
@@ -1136,6 +1200,239 @@ mod tests {
         assert_eq!(first.returned_to_pool + first.deallocated, 0);
         assert_eq!(second.returned_to_pool + second.deallocated, 0);
         assert_eq!(mgr.live_resource_count(), 0);
+    }
+
+    // --- Sharing ---
+
+    fn holders(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("test holder counts are non-zero")
+    }
+
+    /// Whether `result` is the error for a handle that no longer resolves.
+    ///
+    /// A freed slot reports `NotAllocated` until it is reused and `StaleHandle`
+    /// once a newer generation occupies it; either means the buffer is gone.
+    fn handle_is_gone<T>(result: error::Result<T>) -> bool {
+        matches!(
+            result,
+            Err(ResourceError::NotAllocated { .. } | ResourceError::StaleHandle { .. })
+        )
+    }
+
+    /// A host-owned buffer carrying `payload`, as a stage's emitted output is
+    /// by the time the reactor delivers it: written by its producer, then
+    /// transferred to the host.
+    fn emitted_buffer(
+        mgr: &DefaultResourceManager,
+        producer: ComponentId,
+        flow: FlowId,
+        payload: &[u8],
+    ) -> BufferHandle {
+        let owner = OwnerId::Component(producer);
+        let handle = mgr.allocate(owner, 256, flow).unwrap();
+        mgr.write_payload(handle, owner, 0, payload, flow).unwrap();
+        mgr.transfer_ownership(handle, owner, OwnerId::Host)
+            .unwrap();
+        handle
+    }
+
+    #[test]
+    fn a_shared_buffer_returns_to_the_pool_only_on_its_last_release() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+        mgr.register_component(ComponentId::new(1), None);
+
+        let handle = emitted_buffer(&mgr, ComponentId::new(1), flow, b"payload");
+        mgr.share(handle, OwnerId::Host, holders(3)).unwrap();
+        assert_eq!(mgr.inspect(handle).unwrap().holders, 3);
+
+        mgr.release(handle, OwnerId::Host).unwrap();
+        mgr.release(handle, OwnerId::Host).unwrap();
+        // Two holders are done; the third has not read it yet, so the bytes
+        // must still be there for it.
+        assert_eq!(mgr.live_resource_count(), 1);
+        assert_eq!(mgr.inspect(handle).unwrap().holders, 1);
+        assert_eq!(
+            mgr.read_payload(handle, OwnerId::Host, 0, 7, flow).unwrap(),
+            b"payload"
+        );
+
+        mgr.release(handle, OwnerId::Host).unwrap();
+        assert_eq!(mgr.live_resource_count(), 0);
+        assert!(
+            handle_is_gone(mgr.inspect(handle)),
+            "the last release must free the buffer"
+        );
+    }
+
+    #[test]
+    fn a_release_after_the_last_holder_is_refused() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+        mgr.register_component(ComponentId::new(1), None);
+
+        let handle = emitted_buffer(&mgr, ComponentId::new(1), flow, b"x");
+        mgr.share(handle, OwnerId::Host, holders(2)).unwrap();
+        mgr.release(handle, OwnerId::Host).unwrap();
+        mgr.release(handle, OwnerId::Host).unwrap();
+
+        // A third release has no holder to retire: the handle no longer
+        // resolves, and nothing else may be freed on its behalf.
+        assert!(handle_is_gone(mgr.release(handle, OwnerId::Host)));
+    }
+
+    #[test]
+    fn a_shared_buffer_cannot_be_written_relabelled_or_transferred() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+
+        let owner = OwnerId::Host;
+        let handle = mgr.allocate(owner, 256, flow).unwrap();
+        mgr.write_payload(handle, owner, 0, b"original", flow)
+            .unwrap();
+        mgr.set_content_type(handle, owner, "text/plain").unwrap();
+        mgr.share(handle, owner, holders(2)).unwrap();
+
+        let shared = |result: error::Result<()>| {
+            matches!(result, Err(ResourceError::SharedBuffer { holders: 2, .. }))
+        };
+        assert!(shared(mgr.write_payload(
+            handle,
+            owner,
+            0,
+            b"tampered",
+            flow
+        )));
+        assert!(shared(mgr.set_content_type(
+            handle,
+            owner,
+            "application/json"
+        )));
+        assert!(shared(mgr.transfer_ownership(
+            handle,
+            owner,
+            OwnerId::Component(ComponentId::new(2))
+        )));
+
+        // None of the refused operations changed what a holder reads.
+        assert_eq!(
+            mgr.read_payload(handle, owner, 0, 8, flow).unwrap(),
+            b"original"
+        );
+        assert_eq!(mgr.content_type(handle).unwrap(), "text/plain");
+        assert_eq!(mgr.inspect(handle).unwrap().owner, owner);
+    }
+
+    #[test]
+    fn sharing_requires_the_owner() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+
+        let handle = mgr.allocate(OwnerId::Host, 64, flow).unwrap();
+        assert!(matches!(
+            mgr.share(handle, OwnerId::Component(ComponentId::new(3)), holders(2)),
+            Err(ResourceError::NotOwner { .. })
+        ));
+        assert_eq!(mgr.inspect(handle).unwrap().holders, 1);
+    }
+
+    #[test]
+    fn a_freed_buffer_cannot_be_shared() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+
+        let handle = mgr.allocate(OwnerId::Host, 64, flow).unwrap();
+        mgr.release(handle, OwnerId::Host).unwrap();
+        assert!(handle_is_gone(mgr.share(handle, OwnerId::Host, holders(2))));
+    }
+
+    #[test]
+    fn a_component_owned_shared_buffer_keeps_its_budget_until_the_last_release() {
+        // Budget is charged once per allocation, so it must be returned once:
+        // by the release that frees the buffer, not by each holder's.
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        let component = ComponentId::new(1);
+        mgr.register_flow(flow);
+        mgr.register_component(component, Some(256));
+
+        let owner = OwnerId::Component(component);
+        let handle = mgr.allocate(owner, 100, flow).unwrap();
+        mgr.share(handle, owner, holders(2)).unwrap();
+
+        mgr.release(handle, owner).unwrap();
+        assert!(
+            mgr.allocate(owner, 100, flow).is_err(),
+            "the budget was returned while a holder still had the buffer"
+        );
+        assert_eq!(mgr.resources_held_by(component), vec![handle.resource_id()]);
+
+        mgr.release(handle, owner).unwrap();
+        assert!(mgr.resources_held_by(component).is_empty());
+        let reused = mgr
+            .allocate(owner, 100, flow)
+            .expect("the last release must return the budget");
+        mgr.release(reused, owner).unwrap();
+    }
+
+    #[test]
+    fn terminal_reclamation_frees_a_buffer_some_holders_never_released() {
+        // A flow that fails mid-fan-out leaves shared buffers whose remaining
+        // holders will never run. The flow-keyed sweep must free them anyway.
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+        mgr.register_component(ComponentId::new(1), None);
+
+        let handle = emitted_buffer(&mgr, ComponentId::new(1), flow, b"orphaned");
+        mgr.share(handle, OwnerId::Host, holders(4)).unwrap();
+        mgr.release(handle, OwnerId::Host).unwrap();
+
+        let stats = mgr.reclaim_flow_buffers(flow);
+        assert_eq!(stats.returned_to_pool + stats.deallocated, 1);
+        assert_eq!(mgr.live_resource_count(), 0);
+    }
+
+    #[test]
+    fn a_fanned_out_element_is_copied_once_in_and_once_per_reader() {
+        // The fan-out hot path, as the reactor and invoker drive it: the
+        // producer writes once, the buffer is handed to two consumers without
+        // being duplicated, each consumer reads it, and each releases it.
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        mgr.register_flow(flow);
+        mgr.register_component(ComponentId::new(1), None);
+
+        for i in 0u64..50 {
+            let payload = format!("element-{i:03}");
+            let handle = emitted_buffer(&mgr, ComponentId::new(1), flow, payload.as_bytes());
+            mgr.share(handle, OwnerId::Host, holders(2)).unwrap();
+
+            for _consumer in 0..2 {
+                let read = mgr
+                    .read_payload(handle, OwnerId::Host, 0, payload.len() as u32, flow)
+                    .unwrap();
+                assert_eq!(read, payload.as_bytes());
+                mgr.release(handle, OwnerId::Host).unwrap();
+            }
+        }
+
+        assert_eq!(
+            mgr.live_resource_count(),
+            0,
+            "every shared buffer was freed"
+        );
+        let stats = mgr.flow_copy_stats(flow);
+        // One write by the producer, one read per consumer — and no copy made
+        // to give the second consumer its own buffer.
+        assert_eq!(stats.total_copy_ops, 50 * 3);
+        assert_eq!(stats.copies_by_reason[0], 50 * 2, "HostToComponent reads");
+        assert_eq!(stats.copies_by_reason[1], 50, "ComponentToHost writes");
     }
 
     // --- Content Type ---

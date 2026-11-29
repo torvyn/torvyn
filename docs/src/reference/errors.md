@@ -49,13 +49,17 @@ Every error produced by the Torvyn CLI and runtime includes a unique error code,
 
 | Code | Name | Cause | Fix |
 |------|------|-------|-----|
-| `E0300` | `AllocationFailed` | Buffer allocation failed (pool exhausted and system allocator failed). | Increase pool sizes or reduce component memory budgets. |
-| `E0301` | `PoolExhausted` | Buffer pool for the requested tier is empty. | Increase pool size for the affected tier, or switch exhaustion policy to `fallback-alloc`. |
-| `E0302` | `NotOwner` | A component attempted to access a buffer it does not own. | This indicates a contract or runtime bug. Report the issue. |
-| `E0303` | `StaleHandle` | A component used a buffer handle that has been invalidated (wrong generation). | This indicates a use-after-free pattern in component code. Review component logic. |
-| `E0304` | `BorrowsOutstanding` | Attempted to transfer or free a buffer while borrows are still active. | Ensure all borrows are released before transferring ownership. |
-| `E0305` | `CapacityExceeded` | A write to a mutable buffer would exceed its capacity. | Allocate a larger buffer or write data in smaller chunks. |
-| `E0310` | `BudgetExceeded` | A component exceeded its per-component memory budget. | Increase `max_memory_per_component` or optimize component memory usage. |
+| `E0300` | `StaleHandle` | A buffer handle refers to a slot that has been freed and reused (wrong generation). | This indicates a use-after-free pattern or a lifecycle mismatch. Review component logic, or report the issue if it is the runtime's. |
+| `E0301` | `NotOwner` | An entity other than a buffer's owner tried to transfer, free, or mutate it. | This indicates a contract or runtime bug. Report the issue. |
+| `E0302` | `NotAllocated` | A handle refers to a buffer that is not allocated (it is in the pool). | Allocate the buffer before using it. A freed handle reports this until its slot is reused. |
+| `E0303` | `BorrowsOutstanding` | Attempted to transfer, free, or write a buffer while borrows are still active. | Ensure all borrows are released before transferring or freeing. |
+| `E0304` | `MutableLeaseActive` | Reserved for leases, which are not implemented yet. | Not raised by the current runtime. |
+| `E0305` | `ReadOnlyLeasesActive` | Reserved for leases, which are not implemented yet. | Not raised by the current runtime. |
+| `E0306` | `BudgetExceeded` | A component exceeded its per-component memory budget. | Release unused buffers, or increase the component's memory limit in `Torvyn.toml`. |
+| `E0307` | `AllocationFailed` | Buffer allocation failed: the pool was empty and the system allocator failed too. | Increase pool sizes or reduce concurrent buffer usage. |
+| `E0308` | `CapacityExceeded` | A write would exceed the buffer's capacity, or an allocation asked for more than the 16 MiB maximum. | Allocate a larger buffer or write data in smaller chunks. |
+| `E0309` | `OutOfBounds` | A read or write offset lies outside the buffer. | Verify the offset is within the buffer's valid range. |
+| `E0310` | `SharedBuffer` | A buffer delivered to several consumers (fan-out) was asked to change owner, contents, or holder count before every consumer had released it. | This indicates a runtime bug: a shared buffer is read-only until its last holder releases it. Report the issue. |
 
 ## Reactor Errors (E0400–E0499)
 

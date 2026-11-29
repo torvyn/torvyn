@@ -204,6 +204,8 @@ pub struct BufferFlags {
 /// - `state` accurately reflects the ownership state machine.
 /// - `borrow_count` is zero when `state` is not `Borrowed`.
 /// - `owner` is `Transit` only when `state` is `Transit`.
+/// - `extra_holders` is zero unless the buffer has been shared, and a shared
+///   buffer is never transferred or written.
 /// - `buffer_ptr` is non-null and points to a valid, aligned buffer allocation.
 #[derive(Debug)]
 pub struct ResourceEntry {
@@ -215,6 +217,14 @@ pub struct ResourceEntry {
     pub owner: OwnerId,
     /// Number of outstanding borrows. Zero unless state is Borrowed.
     pub borrow_count: u32,
+    /// Holders beyond the first that must each release the buffer before it
+    /// returns to the pool.
+    ///
+    /// Zero for an unshared buffer, which the first release returns to the
+    /// pool. Fan-out sets it once, when a stage's output is delivered to more
+    /// than one consumer: each consumer releases its copy of the handle when
+    /// it is done, and only the last of those releases frees the buffer.
+    pub extra_holders: u32,
     /// Pointer to the buffer allocation (header + payload).
     /// This is raw because the buffer is allocated via the system allocator
     /// and managed manually.
@@ -236,6 +246,25 @@ pub struct ResourceEntry {
     pub flow_id: FlowId,
     /// Timestamp when this resource was allocated (nanoseconds since epoch).
     pub created_at_ns: u64,
+}
+
+impl ResourceEntry {
+    /// How many holders must release this buffer before it returns to the
+    /// pool: 1 for an unshared buffer.
+    ///
+    /// # HOT PATH — arithmetic only.
+    #[inline]
+    pub fn holders(&self) -> u32 {
+        self.extra_holders.saturating_add(1)
+    }
+
+    /// Whether more than one holder currently shares this buffer.
+    ///
+    /// # HOT PATH — arithmetic only.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        self.extra_holders > 0
+    }
 }
 
 // ResourceEntry cannot be Send/Sync automatically because of NonNull.

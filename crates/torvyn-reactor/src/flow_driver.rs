@@ -3,6 +3,7 @@
 //! Per Doc 04 §1.3: one Tokio task per flow. The flow driver owns all
 //! stream state and runs the scheduling loop.
 
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -14,7 +15,9 @@ use torvyn_types::{
     InvocationStatus, ProcessError, StreamId,
 };
 
-use torvyn_engine::{ComponentInstance, ComponentInvoker, ProcessResult, StreamElement};
+use torvyn_engine::{
+    ComponentInstance, ComponentInvoker, OutputElement, ProcessResult, StreamElement,
+};
 
 use crate::backpressure::check_backpressure_transition;
 use crate::cancellation::{CancellationReason, FlowCancellation};
@@ -194,6 +197,12 @@ pub struct FlowDriver<I: ComponentInvoker, E: EventSink> {
     event_tx: mpsc::Sender<ReactorEvent>,
     /// Current flow state.
     state: FlowState,
+    /// For each stage, whether it is a source that was last told to pause.
+    ///
+    /// A source feeding several streams is told about their congestion
+    /// together, so the driver remembers what it last said rather than
+    /// relaying each stream's transitions. `false` for every other stage.
+    sources_paused: Vec<bool>,
     /// Timestamp when the flow entered Running state.
     started_at: Option<Instant>,
     /// Sequence counter for element metadata assignment.
@@ -240,7 +249,9 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         event_tx: mpsc::Sender<ReactorEvent>,
     ) -> Self {
         let stream_index = StreamIndex::build(&config.topology, &streams);
+        let scheduler = DemandDrivenPolicy::new(&config.topology);
         let component_metrics = vec![ComponentMetrics::new(); config.topology.stages.len()];
+        let sources_paused = vec![false; config.topology.stages.len()];
         let yield_ctrl = YieldController::new(
             config.priority.elements_per_yield(),
             config.yield_config.time_quantum,
@@ -253,7 +264,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             stream_index,
             instances,
             component_metrics,
-            scheduler: DemandDrivenPolicy,
+            scheduler,
             invoker,
             event_sink,
             cancellation,
@@ -262,6 +273,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             yield_ctrl,
             event_tx,
             state: FlowState::Instantiated,
+            sources_paused,
             started_at: None,
             next_global_sequence: 0,
             epoch_anchor: None,
@@ -562,50 +574,25 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
 
         match output {
             Some(element) => {
-                // Enqueue into the output stream.
-                let output_streams = &self.stream_index.outputs[stage_idx];
-                if let Some(&si) = output_streams.first() {
-                    let seq = self.next_global_sequence;
-                    self.next_global_sequence += 1;
-                    // The source is where an element's identity begins, so
-                    // this sequence is both the stream sequence and the
-                    // origin sequence every later stage carries forward.
-                    self.current_element_sequence = Some(seq);
-                    let elem_ref = StreamElementRef {
-                        sequence: seq,
-                        origin_sequence: seq,
+                // The source is where an element's identity begins, so this
+                // sequence is both the stream sequence and the origin
+                // sequence every later stage carries forward.
+                let sequence = self.take_sequence();
+                self.current_element_sequence = Some(sequence);
+                self.deliver_to_all_outputs(
+                    stage_idx,
+                    StreamElementRef {
+                        sequence,
+                        origin_sequence: sequence,
                         buffer_handle: element.payload,
                         meta: ElementMeta::new(
-                            seq,
+                            sequence,
                             torvyn_types::current_timestamp_ns(),
                             element.meta.content_type,
                         ),
                         enqueued_at: Instant::now(),
-                    };
-                    let stream = &mut self.streams[si];
-                    consume_demand(stream);
-                    let push_result = stream.queue.push(elem_ref);
-                    match push_result {
-                        PushResult::Ok => {
-                            stream.metrics.record_enqueue(stream.queue.len() as u32);
-                            self.event_sink.record_element_transfer(
-                                self.flow_id,
-                                stream.id,
-                                seq,
-                                stream.queue.len() as u32,
-                            );
-                        }
-                        PushResult::Full(_) => {
-                            // Should not happen if demand is correctly managed.
-                            warn!(
-                                flow_id = %self.flow_id,
-                                stream = %stream.id,
-                                "queue full despite demand check"
-                            );
-                        }
-                        _ => {}
-                    }
-                }
+                    },
+                )?;
             }
             None => {
                 // Source complete.
@@ -679,54 +666,207 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         // Enqueue output into downstream stream(s).
         match result {
             ProcessResult::Output(output) => {
-                let output_streams = &self.stream_index.outputs[stage_idx];
-                if let Some(&si) = output_streams.first() {
-                    let seq = self.next_global_sequence;
-                    self.next_global_sequence += 1;
-                    let out_ref = StreamElementRef {
-                        sequence: seq,
+                let sequence = self.take_sequence();
+                self.deliver_to_all_outputs(
+                    stage_idx,
+                    StreamElementRef {
+                        sequence,
                         origin_sequence,
                         buffer_handle: output.payload,
-                        meta: ElementMeta::new(seq, origin_timestamp_ns, output.meta.content_type),
+                        meta: ElementMeta::new(
+                            sequence,
+                            origin_timestamp_ns,
+                            output.meta.content_type,
+                        ),
                         enqueued_at: Instant::now(),
-                    };
-                    let stream = &mut self.streams[si];
-                    consume_demand(stream);
-                    let _ = stream.queue.push(out_ref);
-                    stream.metrics.record_enqueue(stream.queue.len() as u32);
-                }
+                    },
+                )?;
             }
             ProcessResult::Filtered => {
-                // Element filtered out; no output to enqueue.
-                // Buffer should be returned to pool by resource manager.
+                // Element filtered out; no output to enqueue. The invoker
+                // has already released the input it consumed.
             }
             ProcessResult::Multiple(outputs) => {
-                // Fan-out: enqueue into multiple output streams.
-                let output_streams = self.stream_index.outputs[stage_idx].clone();
-                for (i, output) in outputs.into_iter().enumerate() {
-                    if let Some(&si) = output_streams.get(i) {
-                        let seq = self.next_global_sequence;
-                        self.next_global_sequence += 1;
-                        let out_ref = StreamElementRef {
-                            sequence: seq,
-                            origin_sequence,
-                            buffer_handle: output.payload,
-                            meta: ElementMeta::new(
-                                seq,
-                                origin_timestamp_ns,
-                                output.meta.content_type,
-                            ),
-                            enqueued_at: Instant::now(),
-                        };
-                        let stream = &mut self.streams[si];
-                        consume_demand(stream);
-                        let _ = stream.queue.push(out_ref);
-                        stream.metrics.record_enqueue(stream.queue.len() as u32);
-                    }
-                }
+                self.route_by_position(
+                    stage_idx,
+                    component_id,
+                    origin_sequence,
+                    origin_timestamp_ns,
+                    outputs,
+                )?;
             }
         }
         Ok(())
+    }
+
+    /// Hand out the next flow-wide sequence number.
+    ///
+    /// # HOT PATH
+    #[inline]
+    fn take_sequence(&mut self) -> u64 {
+        let sequence = self.next_global_sequence;
+        self.next_global_sequence += 1;
+        sequence
+    }
+
+    /// Deliver an element a stage emitted to every stream the stage feeds.
+    ///
+    /// This is fan-out: every downstream branch receives the element, in the
+    /// order the stage emitted it, under the same sequence number. The
+    /// payload is not copied per branch. Every stream carries the same buffer
+    /// handle, and the buffer is first shared through the invoker so that it
+    /// outlives every consumer but the last; without that, the first branch
+    /// to consume it would free it while the others had yet to read it.
+    ///
+    /// The scheduler selects a producer only when every one of its output
+    /// streams can accept an element, so delivery should never find a full
+    /// queue. It checks anyway, before touching any stream, and fails the
+    /// flow if it does: a partial delivery would leave branches disagreeing
+    /// about what the stage produced, and an element dropped without a word
+    /// is precisely the failure this exists to prevent.
+    ///
+    /// # HOT PATH — once per element a source or processor emits.
+    fn deliver_to_all_outputs(
+        &mut self,
+        stage_idx: usize,
+        element: StreamElementRef,
+    ) -> Result<(), FlowError> {
+        let outputs = &self.stream_index.outputs[stage_idx];
+        let Some((&last, rest)) = outputs.split_last() else {
+            return Err(FlowError::Internal(format!(
+                "stage {stage_idx} emitted an element but feeds no stream"
+            )));
+        };
+
+        if let Some(&full) = outputs.iter().find(|&&si| self.streams[si].queue.is_full()) {
+            return Err(Self::overrun(self.streams[full].id, stage_idx));
+        }
+
+        if !rest.is_empty() {
+            let consumers = u32::try_from(outputs.len())
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| {
+                    FlowError::Internal(format!(
+                        "stage {stage_idx} feeds {} streams, more than one buffer can be \
+                         shared across",
+                        outputs.len()
+                    ))
+                })?;
+            self.invoker
+                .share_payload(&self.instances[stage_idx], element.buffer_handle, consumers)
+                .map_err(|e| {
+                    FlowError::Internal(format!(
+                        "could not share the output of stage {stage_idx} across \
+                         {consumers} streams: {e}"
+                    ))
+                })?;
+        }
+
+        for &si in rest {
+            Self::enqueue(
+                &mut self.streams[si],
+                &self.event_sink,
+                self.flow_id,
+                element.clone(),
+            )?;
+        }
+        Self::enqueue(
+            &mut self.streams[last],
+            &self.event_sink,
+            self.flow_id,
+            element,
+        )
+    }
+
+    /// Deliver a router's elements by position: element `i` to the stage's
+    /// `i`-th output stream, and to no other.
+    ///
+    /// This is what [`ProcessResult::Multiple`] means. Each element reaches
+    /// exactly one stream, so none is shared. A component that returns more
+    /// elements than its stage has streams has broken that contract, and the
+    /// flow fails naming it — the elements without a stream used to be
+    /// dropped without a word.
+    ///
+    /// # HOT PATH — once per routing decision.
+    fn route_by_position(
+        &mut self,
+        stage_idx: usize,
+        component_id: ComponentId,
+        origin_sequence: u64,
+        origin_timestamp_ns: u64,
+        outputs: Vec<OutputElement>,
+    ) -> Result<(), FlowError> {
+        let stream_count = self.stream_index.outputs[stage_idx].len();
+        if outputs.len() > stream_count {
+            return Err(FlowError::ComponentError {
+                component: component_id,
+                error: ProcessError::Internal(format!(
+                    "returned {} routed elements, but its stage feeds {stream_count} \
+                     stream(s); element i is delivered to output stream i",
+                    outputs.len()
+                )),
+            });
+        }
+
+        let targets = &self.stream_index.outputs[stage_idx][..outputs.len()];
+        if let Some(&full) = targets.iter().find(|&&si| self.streams[si].queue.is_full()) {
+            return Err(Self::overrun(self.streams[full].id, stage_idx));
+        }
+
+        for (position, output) in outputs.into_iter().enumerate() {
+            let si = self.stream_index.outputs[stage_idx][position];
+            let sequence = self.take_sequence();
+            Self::enqueue(
+                &mut self.streams[si],
+                &self.event_sink,
+                self.flow_id,
+                StreamElementRef {
+                    sequence,
+                    origin_sequence,
+                    buffer_handle: output.payload,
+                    meta: ElementMeta::new(sequence, origin_timestamp_ns, output.meta.content_type),
+                    enqueued_at: Instant::now(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Append `element` to `stream`, spending one of its demand credits, and
+    /// record the transfer.
+    ///
+    /// # HOT PATH — once per element per stream it is delivered to.
+    #[inline]
+    fn enqueue(
+        stream: &mut StreamState,
+        event_sink: &E,
+        flow_id: FlowId,
+        element: StreamElementRef,
+    ) -> Result<(), FlowError> {
+        let sequence = element.sequence;
+        let PushResult::Ok = stream.queue.push(element) else {
+            return Err(FlowError::Internal(format!(
+                "stream {} had no room for an element it was delivered",
+                stream.id
+            )));
+        };
+        consume_demand(stream);
+        let depth = stream.queue.len() as u32;
+        stream.metrics.record_enqueue(depth);
+        event_sink.record_element_transfer(flow_id, stream.id, sequence, depth);
+        Ok(())
+    }
+
+    /// The error for a stage selected to run while one of its outputs was
+    /// full — an invariant the scheduler is meant to uphold.
+    ///
+    /// # COLD PATH
+    fn overrun(stream: StreamId, stage_idx: usize) -> FlowError {
+        FlowError::Internal(format!(
+            "stream {stream} was full when stage {stage_idx} emitted into it; a stage \
+             is scheduled only when every stream it feeds has room"
+        ))
     }
 
     /// Execute a sink push.
@@ -791,11 +931,13 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
 
     /// Check all streams for backpressure transitions.
     ///
+    /// Returns the index of every stream whose backpressure state changed.
+    ///
     /// # HOT PATH
-    fn check_backpressure_all(&mut self) -> Vec<(usize, BackpressureSignal)> {
-        // Which streams changed state, and to what. Collected rather than
-        // acted on in place: notifying the producer is a guest call, and the
-        // loop below holds `&mut self.streams`.
+    fn check_backpressure_all(&mut self) -> Vec<usize> {
+        // Which streams changed state. Collected rather than acted on in
+        // place: notifying the producer is a guest call, and the loop below
+        // holds `&mut self.streams`.
         let mut transitions = Vec::new();
 
         for (stream_idx, stream) in self.streams.iter_mut().enumerate() {
@@ -809,7 +951,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             {
                 if activate {
                     if stream.backpressure.try_activate() {
-                        transitions.push((stream_idx, BackpressureSignal::Pause));
+                        transitions.push(stream_idx);
                         stream.metrics.record_backpressure_event();
                         self.event_sink.record_backpressure(
                             self.flow_id,
@@ -826,7 +968,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                         );
                     }
                 } else if let Some(duration) = stream.backpressure.try_deactivate() {
-                    transitions.push((stream_idx, BackpressureSignal::Ready));
+                    transitions.push(stream_idx);
                     stream.metrics.add_backpressure_duration(duration);
                     self.event_sink.record_backpressure(
                         self.flow_id,
@@ -848,7 +990,14 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         transitions
     }
 
-    /// Tell each affected stream's producer that congestion began or eased.
+    /// Tell each affected source that congestion began or eased.
+    ///
+    /// The signal describes a source's outputs together. A source feeding
+    /// several streams can be pulled again only when all of them have room,
+    /// so it is congested while any of them is: it hears `Pause` when the
+    /// first becomes congested and `Ready` when the last drains, never once
+    /// per stream. Relaying each stream's transitions would tell it to
+    /// resume while a branch was still full, and to pause twice in a row.
     ///
     /// Declining to call `pull` already stops a source that generates its data
     /// inside `pull`. It does not stop one holding an external subscription —
@@ -860,8 +1009,8 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     ///
     /// # WARM PATH — one guest call per transition. Hysteresis is what keeps
     /// transitions rare; this is not on the per-element path.
-    async fn notify_producers(&mut self, transitions: Vec<(usize, BackpressureSignal)>) {
-        for (stream_idx, signal) in transitions {
+    async fn notify_producers(&mut self, transitions: Vec<usize>) {
+        for stream_idx in transitions {
             let Some(&stage_idx) = self.stream_index.producers.get(stream_idx) else {
                 continue;
             };
@@ -874,6 +1023,24 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             if stage.role != ComponentRole::Source {
                 continue;
             }
+
+            let congested = self.stream_index.outputs[stage_idx]
+                .iter()
+                .any(|&si| self.streams[si].backpressure.is_active());
+            if congested == self.sources_paused[stage_idx] {
+                // Another of this source's streams changed, but not the
+                // source's own state: it is still congested, or still clear.
+                continue;
+            }
+            // Recorded before the call: a source that traps while being told
+            // is still paused or resumed by the scheduler, and the next
+            // signal it receives must be the opposite of this one.
+            self.sources_paused[stage_idx] = congested;
+            let signal = if congested {
+                BackpressureSignal::Pause
+            } else {
+                BackpressureSignal::Ready
+            };
 
             let component_id = stage.component_id;
             let Some(instance) = self.instances.get_mut(stage_idx) else {
@@ -1092,6 +1259,17 @@ mod tests {
                 return Err(self.current_error());
             }
             Ok(BackpressureSignal::Ready)
+        }
+
+        /// Synthetic payloads are never released by this invoker, so a handle can
+        /// reach any number of consumers without being shared.
+        fn share_payload(
+            &self,
+            _producer: &ComponentInstance,
+            _payload: BufferHandle,
+            _consumers: std::num::NonZeroU32,
+        ) -> Result<(), ProcessError> {
+            Ok(())
         }
 
         async fn invoke_init(

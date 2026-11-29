@@ -431,6 +431,19 @@ pub enum ResourceError {
         /// The buffer size.
         buffer_size: u64,
     },
+    /// The buffer is shared by more than one holder, which forbids the
+    /// requested operation.
+    ///
+    /// Fan-out delivers one buffer to every consumer of a stage rather than
+    /// copying it per branch, so a shared buffer is read by several holders
+    /// that each release it independently. Changing its owner, its contents,
+    /// or its holder count while they do would change what they read.
+    SharedBuffer {
+        /// The resource handle.
+        handle: ResourceId,
+        /// How many holders currently share the buffer.
+        holders: u32,
+    },
 }
 
 impl fmt::Display for ResourceError {
@@ -521,6 +534,14 @@ impl fmt::Display for ResourceError {
                     "[E0309] Out of bounds access on {handle}: \
                        offset={offset}, buffer_size={buffer_size}B. \
                        Verify offset is within the buffer's valid range."
+                )
+            }
+            ResourceError::SharedBuffer { handle, holders } => {
+                write!(
+                    f,
+                    "[E0310] Resource {handle} is shared by {holders} holders. A shared buffer \
+                       cannot change owner, contents, or holders until every holder has \
+                       released it."
                 )
             }
         }
@@ -1177,6 +1198,18 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("E0306"));
         assert!(msg.contains("Torvyn.toml"));
+    }
+
+    #[test]
+    fn test_resource_error_shared_buffer_display() {
+        let err = ResourceError::SharedBuffer {
+            handle: ResourceId::new(7, 2),
+            holders: 3,
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains("E0310"));
+        assert!(msg.contains("resource-7:g2"));
+        assert!(msg.contains("shared by 3 holders"));
     }
 
     // --- ReactorError ---

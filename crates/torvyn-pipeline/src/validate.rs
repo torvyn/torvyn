@@ -88,8 +88,8 @@ fn check_source_and_sink(flow_name: &str, nodes: &[TopologyNode], report: &mut V
     }
 }
 
-/// Check role consistency: sources have no incoming, sinks have no outgoing,
-/// processors/filters/routers have both.
+/// Check role consistency: sources have outgoing edges and no incoming,
+/// sinks have no outgoing, processors/filters/routers have both.
 ///
 /// # COLD PATH
 fn check_role_consistency(
@@ -106,6 +106,16 @@ fn check_role_consistency(
             ComponentRole::Source => {
                 if has_incoming {
                     report.push(PipelineError::SourceHasIncoming {
+                        flow_name: flow_name.to_owned(),
+                        node_name: node.name().to_owned(),
+                    });
+                }
+                // Reachability cannot catch this: every source is reachable
+                // from a source. Such a node used to pass validation and then
+                // never run, because the scheduler found nothing for it to
+                // feed — a declared stage that silently did nothing.
+                if !has_outgoing {
+                    report.push(PipelineError::SourceHasNoOutgoing {
                         flow_name: flow_name.to_owned(),
                         node_name: node.name().to_owned(),
                     });
@@ -520,6 +530,53 @@ mod tests {
             .errors()
             .iter()
             .any(|e| matches!(e, PipelineError::SinkHasOutgoing { .. })));
+    }
+
+    #[test]
+    fn a_source_that_feeds_nothing_is_rejected() {
+        // Every source is reachable from a source, so connectedness alone let
+        // this through — and the scheduler then never pulled the orphan.
+        let nodes = vec![
+            make_node("s", ComponentRole::Source),
+            make_node("k", ComponentRole::Sink),
+            make_node("orphan", ComponentRole::Source),
+        ];
+        let edges = vec![TopologyEdge::new(0, "output".into(), 1, "input".into())];
+        let mut report = ValidationReport::new("test");
+        let _order = validate_topology("test", &nodes, &edges, &mut report);
+
+        let orphaned: Vec<&PipelineError> = report
+            .errors()
+            .iter()
+            .filter(|e| matches!(e, PipelineError::SourceHasNoOutgoing { .. }))
+            .collect();
+        assert_eq!(orphaned.len(), 1, "errors: {:?}", report.errors());
+        let message = orphaned[0].to_string();
+        assert!(
+            message.contains("E0928") && message.contains("'orphan'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_fanned_out_source_and_a_fanned_in_sink_are_valid() {
+        let nodes = vec![
+            make_node("s", ComponentRole::Source),
+            make_node("a", ComponentRole::Processor),
+            make_node("b", ComponentRole::Processor),
+            make_node("k", ComponentRole::Sink),
+        ];
+        let edges = vec![
+            TopologyEdge::new(0, "output".into(), 1, "input".into()),
+            TopologyEdge::new(0, "output".into(), 2, "input".into()),
+            TopologyEdge::new(1, "output".into(), 3, "input".into()),
+            TopologyEdge::new(2, "output".into(), 3, "input".into()),
+        ];
+        let mut report = ValidationReport::new("test");
+        let order = validate_topology("test", &nodes, &edges, &mut report);
+
+        assert!(report.is_ok(), "errors: {:?}", report.errors());
+        assert_eq!(order.len(), 4);
     }
 
     #[test]

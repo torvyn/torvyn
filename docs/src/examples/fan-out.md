@@ -1,5 +1,27 @@
 # Fan-Out
 
+> **Status: the router in this example is not yet runnable.** It uses the
+> `torvyn:filtering/router` interface, which the runtime does not implement
+> yet — it is a Phase 1 item on the roadmap — so `torvyn run` fails at
+> instantiation.
+>
+> Fan-out without a router runs today. Connect one output to several nodes and
+> every element is delivered to every one of them, in order:
+>
+> ```toml
+> [[flow.main.edges]]
+> from = { node = "source", port = "output" }
+> to = { node = "sink", port = "input" }
+>
+> [[flow.main.edges]]
+> from = { node = "source", port = "output" }
+> to = { node = "audit", port = "input" }
+> ```
+>
+> The branches share one buffer rather than a copy each, and the source runs at
+> the pace of the slowest branch. What a router adds is choosing *which*
+> branches receive each element.
+
 ## What It Demonstrates
 
 A pipeline with fan-out topology: a single source produces events, a router component inspects each event and directs it to one of two branches based on a routing criterion, and each branch has its own processor and sink.

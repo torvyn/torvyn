@@ -54,6 +54,17 @@ pub(crate) fn borrows_outstanding(handle: BufferHandle, count: u32) -> ResourceE
     }
 }
 
+/// Create a [`ResourceError::SharedBuffer`] error.
+///
+/// # COLD PATH
+#[inline]
+pub(crate) fn shared_buffer(handle: BufferHandle, holders: u32) -> ResourceError {
+    ResourceError::SharedBuffer {
+        handle: handle.resource_id(),
+        holders,
+    }
+}
+
 /// Create a [`ResourceError::BudgetExceeded`] error.
 ///
 /// # COLD PATH

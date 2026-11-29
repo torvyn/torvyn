@@ -110,6 +110,17 @@ impl ComponentInvoker for TestInvoker {
         Ok(BackpressureSignal::Ready)
     }
 
+    /// Synthetic payloads are never released by this invoker, so a handle can
+    /// reach any number of consumers without being shared.
+    fn share_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
+        _consumers: std::num::NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        Ok(())
+    }
+
     async fn invoke_init(
         &self,
         _instance: &mut ComponentInstance,
@@ -944,7 +955,7 @@ fn test_scheduling_three_stage_pipeline() {
         .collect();
 
     let index = StreamIndex::build(&topo, &streams);
-    let policy = DemandDrivenPolicy;
+    let mut policy = DemandDrivenPolicy::new(&topo);
 
     // Initially: no elements, source should be selected.
     let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();

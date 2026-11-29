@@ -67,6 +67,7 @@ pub struct StreamConnection {
 /// - Every stage must be reachable from at least one source.
 /// - Sources have no incoming connections.
 /// - Sinks have no outgoing connections.
+/// - Every stage other than a sink has at least one outgoing connection.
 /// - At least one source and one sink must exist.
 #[derive(Clone, Debug)]
 pub struct FlowTopology {
@@ -97,6 +98,7 @@ impl FlowTopology {
     /// 5. Sinks have no outgoing connections.
     /// 6. No cycles (topological sort).
     /// 7. All stages are reachable from a source.
+    /// 8. Every stage other than a sink has at least one outgoing connection.
     ///
     /// # COLD PATH — called once during flow creation.
     ///
@@ -210,6 +212,21 @@ impl FlowTopology {
                 return Err(FlowCreationError::InvalidTopology(format!(
                     "stage {idx} (component {}) is not reachable from any source",
                     self.stages[idx].component_id
+                )));
+            }
+        }
+
+        // Every stage but a sink must feed something. Whatever such a stage
+        // produced would have nowhere to go: a source would be pulled with
+        // nothing to receive its elements, and a processor's output would be
+        // discarded. Checked after reachability, so a stage connected to
+        // nothing at all is reported as unreachable — the more basic fault.
+        for (idx, stage) in self.stages.iter().enumerate() {
+            if stage.role != ComponentRole::Sink && out_edges[idx].is_empty() {
+                return Err(FlowCreationError::InvalidTopology(format!(
+                    "{} stage {idx} (component {}) has no outgoing connections; every stage \
+                     except a sink must feed at least one stream",
+                    stage.role, stage.component_id
                 )));
             }
         }
@@ -409,6 +426,51 @@ mod tests {
         };
         let err = topo.validate().unwrap_err();
         assert!(format!("{err}").contains("Source stage 1"));
+    }
+
+    #[test]
+    fn a_source_that_feeds_nothing_is_rejected() {
+        // Source 2 is reachable — every source is — but nothing consumes it.
+        // Before this check it passed validation and was then never pulled,
+        // silently: a declared stage that did nothing.
+        let topo = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2), source_stage(3)],
+            connections: vec![conn(0, 1)],
+        };
+        let err = format!("{}", topo.validate().unwrap_err());
+        assert!(
+            err.contains("Source stage 2") && err.contains("no outgoing connections"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_processor_that_feeds_nothing_is_rejected() {
+        let topo = FlowTopology {
+            stages: vec![source_stage(1), processor_stage(2), sink_stage(3)],
+            connections: vec![conn(0, 1), conn(0, 2)],
+        };
+        let err = format!("{}", topo.validate().unwrap_err());
+        assert!(
+            err.contains("Processor stage 1") && err.contains("no outgoing connections"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn fan_out_and_fan_in_topologies_are_valid() {
+        // Source → {Processor A, Processor B} → Sink: a diamond, which is
+        // fan-out at the source and fan-in at the sink.
+        let topo = FlowTopology {
+            stages: vec![
+                source_stage(1),
+                processor_stage(2),
+                processor_stage(3),
+                sink_stage(4),
+            ],
+            connections: vec![conn(0, 1), conn(0, 2), conn(1, 3), conn(2, 3)],
+        };
+        topo.validate().expect("a diamond is a valid DAG");
     }
 
     #[test]

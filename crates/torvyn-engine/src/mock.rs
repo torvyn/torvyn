@@ -12,6 +12,7 @@
 //! ```
 
 use async_trait::async_trait;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -281,6 +282,18 @@ impl ComponentInvoker for MockInvoker {
                 "mock invoker with non-mock instance".into(),
             ))
         }
+    }
+
+    /// Mock payloads are synthetic handles that no resource manager owns, and
+    /// the mock never releases a consumed input, so one handle can reach any
+    /// number of consumers without anything to record.
+    fn share_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
+        _consumers: NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        Ok(())
     }
 
     async fn invoke_init(

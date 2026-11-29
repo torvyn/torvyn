@@ -28,8 +28,8 @@ use torvyn_engine::{
 };
 use torvyn_integration_tests::real_wasm::{
     await_flow_terminal, echo_sink_wasm, echo_source_wasm, file_uri, identity_processor_wasm,
-    spawn_real_coordinator, wait_for_sink_count, wait_for_zero_live_buffers, RecordingInvoker,
-    SINK_COMPONENT_ID,
+    spawn_real_coordinator, wait_for_sink_count, wait_for_zero_live_buffers,
+    EverySinkRecordingInvoker, RecordingInvoker, SINK_COMPONENT_ID,
 };
 use torvyn_pipeline::{
     instantiate_pipeline, NodeConfig, PipelineTopology, PipelineTopologyBuilder,
@@ -1026,4 +1026,290 @@ async fn notifying_a_non_source_is_harmless() {
         .invoke_notify_backpressure(&mut instance, component_id, BackpressureSignal::Pause)
         .await
         .expect("notifying a sink must be a no-op, not an error");
+}
+
+// ===========================================================================
+// Fan-out and fan-in
+// ===========================================================================
+//
+// A stage whose output feeds several streams used to deliver every element to
+// the first stream and to nothing else, and the run still reported
+// `Completed`. These drive real components through the real engine, invoker,
+// and resource manager, where the second branch is also the one that would
+// read a buffer the first had already freed.
+
+/// Run `topology` through a real coordinator and wait for it to finish,
+/// returning the pushes every sink recorded and the flow's id.
+async fn run_recording_every_sink(
+    topology: &PipelineTopology,
+    expected_pushes: u64,
+) -> (
+    Vec<(ComponentId, u64)>,
+    torvyn_types::FlowId,
+    Arc<torvyn_resources::DefaultResourceManager>,
+) {
+    let pushes = Arc::new(Mutex::new(Vec::new()));
+    let invoker = Arc::new(EverySinkRecordingInvoker::new(Arc::clone(&pushes)));
+    let engine = WasmtimeEngine::new(WasmtimeEngineConfig::default())
+        .expect("WasmtimeEngine must initialise");
+    let manager = engine.resource_manager();
+
+    let (reactor, _coordinator_join) =
+        spawn_real_coordinator(Arc::clone(&invoker), engine.resource_manager());
+    let handle = instantiate_pipeline(topology, &engine, &invoker, &reactor)
+        .await
+        .expect("instantiate_pipeline must succeed");
+
+    let final_state =
+        await_flow_terminal(&reactor, handle.flow_id(), Duration::from_secs(30)).await;
+    assert_eq!(final_state, FlowState::Completed);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (pushes.lock().expect("pushes mutex").len() as u64) < expected_pushes {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sinks received {} of {expected_pushes} elements",
+            pushes.lock().expect("pushes mutex").len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Every buffer must be freed exactly once: early, and a branch's read
+    // would have failed; never, and it would still be live here.
+    wait_for_zero_live_buffers(&manager, Duration::from_secs(10)).await;
+
+    let recorded = pushes.lock().expect("pushes mutex").clone();
+    (recorded, handle.flow_id(), manager)
+}
+
+fn sequences_at(pushes: &[(ComponentId, u64)], sink: u64) -> Vec<u64> {
+    pushes
+        .iter()
+        .filter(|(component, _)| component.as_u64() == sink)
+        .map(|(_, sequence)| *sequence)
+        .collect()
+}
+
+/// A real source with two outgoing streams: both sinks receive every element,
+/// one buffer serves both, and it is freed after the second has read it.
+#[tokio::test]
+async fn test_real_source_fanned_out_to_two_sinks_delivers_every_element_to_both() {
+    const N: u64 = 50;
+    const SEQ_BYTES: u64 = 8;
+
+    let mut source_cfg = NodeConfig::default();
+    source_cfg.init_config = Some(format!("{{\"count\":{N}}}"));
+    let topology = PipelineTopologyBuilder::new("e2e-fan-out-source")
+        .add_node(
+            "source",
+            ComponentRole::Source,
+            &file_uri(echo_source_wasm()),
+            source_cfg,
+        )
+        .add_node(
+            "primary",
+            ComponentRole::Sink,
+            &file_uri(echo_sink_wasm()),
+            NodeConfig::default(),
+        )
+        .add_node(
+            "audit",
+            ComponentRole::Sink,
+            &file_uri(echo_sink_wasm()),
+            NodeConfig::default(),
+        )
+        .add_edge("source", "output", "primary", "input")
+        .add_edge("source", "output", "audit", "input")
+        .build()
+        .expect("a fanned-out topology must build");
+
+    let (pushes, flow_id, manager) = run_recording_every_sink(&topology, 2 * N).await;
+
+    // Node i is component i + 1: the sinks are 2 and 3.
+    let primary = sequences_at(&pushes, 2);
+    let audit = sequences_at(&pushes, 3);
+    assert_eq!(primary.len() as u64, N, "primary received {primary:?}");
+    assert_eq!(
+        audit, primary,
+        "both branches must see the same elements, in order"
+    );
+    assert!(primary.windows(2).all(|w| w[0] < w[1]), "{primary:?}");
+
+    // One write by the source, one read per sink, and nothing copied to give
+    // the second branch a buffer of its own.
+    let stats = manager.flow_copy_stats(flow_id);
+    assert_eq!(stats.copies_by_reason[1], N, "ComponentToHost writes");
+    assert_eq!(stats.copies_by_reason[0], 2 * N, "HostToComponent reads");
+    assert_eq!(stats.total_copy_ops, 3 * N);
+    assert_eq!(stats.total_payload_bytes, 3 * SEQ_BYTES * N);
+}
+
+/// The same through a real processor whose output feeds two sinks.
+#[tokio::test]
+async fn test_real_processor_fanned_out_to_two_sinks_delivers_every_element_to_both() {
+    const N: u64 = 50;
+
+    let mut source_cfg = NodeConfig::default();
+    source_cfg.init_config = Some(format!("{{\"count\":{N}}}"));
+    let topology = PipelineTopologyBuilder::new("e2e-fan-out-processor")
+        .add_node(
+            "source",
+            ComponentRole::Source,
+            &file_uri(echo_source_wasm()),
+            source_cfg,
+        )
+        .add_node(
+            "processor",
+            ComponentRole::Processor,
+            &file_uri(identity_processor_wasm()),
+            NodeConfig::default(),
+        )
+        .add_node(
+            "primary",
+            ComponentRole::Sink,
+            &file_uri(echo_sink_wasm()),
+            NodeConfig::default(),
+        )
+        .add_node(
+            "audit",
+            ComponentRole::Sink,
+            &file_uri(echo_sink_wasm()),
+            NodeConfig::default(),
+        )
+        .add_edge("source", "output", "processor", "input")
+        .add_edge("processor", "output", "primary", "input")
+        .add_edge("processor", "output", "audit", "input")
+        .build()
+        .expect("a fanned-out topology must build");
+
+    let (pushes, flow_id, manager) = run_recording_every_sink(&topology, 2 * N).await;
+
+    let primary = sequences_at(&pushes, 3);
+    let audit = sequences_at(&pushes, 4);
+    assert_eq!(primary.len() as u64, N, "primary received {primary:?}");
+    assert_eq!(audit, primary);
+
+    // Source write; processor read and write; one read per sink.
+    let stats = manager.flow_copy_stats(flow_id);
+    assert_eq!(
+        stats.copies_by_reason[1],
+        2 * N,
+        "source + processor writes"
+    );
+    assert_eq!(
+        stats.copies_by_reason[0],
+        3 * N,
+        "processor + two sink reads"
+    );
+    assert_eq!(stats.total_copy_ops, 5 * N);
+}
+
+/// Two real sources feeding one sink: everything both produce arrives, and
+/// every buffer is freed.
+#[tokio::test]
+async fn test_real_fan_in_delivers_every_element_from_both_sources() {
+    const FIRST: u64 = 30;
+    const SECOND: u64 = 20;
+
+    let mut first_cfg = NodeConfig::default();
+    first_cfg.init_config = Some(format!("{{\"count\":{FIRST}}}"));
+    let mut second_cfg = NodeConfig::default();
+    second_cfg.init_config = Some(format!("{{\"count\":{SECOND}}}"));
+    let topology = PipelineTopologyBuilder::new("e2e-fan-in")
+        .add_node(
+            "first",
+            ComponentRole::Source,
+            &file_uri(echo_source_wasm()),
+            first_cfg,
+        )
+        .add_node(
+            "second",
+            ComponentRole::Source,
+            &file_uri(echo_source_wasm()),
+            second_cfg,
+        )
+        .add_node(
+            "sink",
+            ComponentRole::Sink,
+            &file_uri(echo_sink_wasm()),
+            NodeConfig::default(),
+        )
+        .add_edge("first", "output", "sink", "input")
+        .add_edge("second", "output", "sink", "input")
+        .build()
+        .expect("a fanned-in topology must build");
+
+    let (pushes, flow_id, manager) = run_recording_every_sink(&topology, FIRST + SECOND).await;
+
+    assert_eq!(sequences_at(&pushes, 3).len() as u64, FIRST + SECOND);
+    let stats = manager.flow_copy_stats(flow_id);
+    assert_eq!(stats.copies_by_reason[1], FIRST + SECOND, "source writes");
+    assert_eq!(stats.copies_by_reason[0], FIRST + SECOND, "sink reads");
+}
+
+/// The path `torvyn run` takes: a flow definition with a fanned-out
+/// processor, started through the host. Every stream carries every element,
+/// and both sinks are invoked once per element.
+///
+/// This also pins the observability record of each stream. Transfers used to
+/// be recorded only where a source emitted into its first stream, so a
+/// processor's output stream always reported zero elements to `torvyn trace`
+/// and `torvyn bench` — as would every fan-out branch but the first.
+#[tokio::test]
+async fn test_host_runs_a_fanned_out_flow_definition_to_completion() {
+    use torvyn_config::EdgeDef;
+    use torvyn_host::HostBuilder;
+
+    const N: u64 = 40;
+
+    let mut flow = host_e2e_flow(N);
+    let mut audit = flow.nodes["sink"].clone();
+    audit.component = file_uri(echo_sink_wasm());
+    flow.nodes.insert("audit".to_owned(), audit);
+    let mut to_audit: EdgeDef = flow.edges[1].clone();
+    to_audit.to.node = "audit".to_owned();
+    flow.edges.push(to_audit);
+
+    let mut host = HostBuilder::new()
+        .with_flow_definition("e2e-fan-out", flow)
+        .build()
+        .await
+        .expect("host must build");
+    let flow_id = host
+        .start_flow("e2e-fan-out")
+        .await
+        .expect("flow must start");
+    tokio::time::timeout(Duration::from_secs(30), host.wait_for_all_flows())
+        .await
+        .expect("the finite flow must reach a terminal state");
+    assert_eq!(
+        host.flow_state(flow_id).await.expect("the flow's state"),
+        FlowState::Completed
+    );
+    let _ = host.shutdown().await;
+
+    let snapshot = host
+        .observability()
+        .snapshot(flow_id)
+        .expect("a completed flow must have recorded metrics");
+    assert_eq!(snapshot.errors_total, 0);
+
+    assert_eq!(
+        snapshot.streams.len(),
+        3,
+        "source→processor, and two branches"
+    );
+    for stream in &snapshot.streams {
+        assert_eq!(
+            stream.elements, N,
+            "stream {} carried {} of {N} elements",
+            stream.stream_id, stream.elements
+        );
+    }
+
+    // The source is pulled once more than it produces, to learn it is done;
+    // the processor and each sink are invoked once per element.
+    let mut invocations: Vec<u64> = snapshot.components.iter().map(|c| c.invocations).collect();
+    invocations.sort_unstable();
+    assert_eq!(invocations, vec![N, N, N, N + 1]);
 }

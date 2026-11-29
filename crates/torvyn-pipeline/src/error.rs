@@ -97,6 +97,15 @@ pub enum PipelineError {
         node_name: String,
     },
 
+    /// A source node has no outgoing edges, so nothing consumes what it
+    /// produces.
+    SourceHasNoOutgoing {
+        /// The flow name.
+        flow_name: String,
+        /// The source node name.
+        node_name: String,
+    },
+
     /// A processor/filter/router node is missing incoming or outgoing edges.
     ProcessorMissingEdges {
         /// The flow name.
@@ -313,6 +322,17 @@ impl fmt::Display for PipelineError {
                     "[E0923] Sink node '{node_name}' in pipeline '{flow_name}' has \
                      outgoing edges. Sink nodes must not have outgoing edges. \
                      Change the node's role or remove the outgoing edges."
+                )
+            }
+            PipelineError::SourceHasNoOutgoing {
+                flow_name,
+                node_name,
+            } => {
+                write!(
+                    f,
+                    "[E0928] Source node '{node_name}' in pipeline '{flow_name}' has no \
+                     outgoing edges, so nothing would consume what it produces. \
+                     Connect it to a downstream node or remove it."
                 )
             }
             PipelineError::ProcessorMissingEdges {

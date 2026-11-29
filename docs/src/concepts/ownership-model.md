@@ -200,6 +200,14 @@ Here is the same lifecycle shown in detail with memory layouts:
  All copies instrumented. All ownership transitions tracked.
 ```
 
+## Fan-Out: One Buffer, Several Consumers
+
+When a stage's output feeds more than one stream, every downstream branch receives every element. The payload is not copied per branch. The buffer stays owned by the host, and each consumer receives a read-only borrow of the same buffer for the duration of its call, exactly as a single consumer would.
+
+What changes is when the buffer is freed. Before delivering the element, the host records how many consumers will release the buffer — its *holder count*. Each consumer's release retires one holder, and only the last returns the buffer to the pool, so a branch that finishes first cannot free a buffer another branch has yet to read. While a buffer is shared it cannot be transferred, written, or relabelled: every holder must read the same bytes. An attempt fails with `E0310`.
+
+Each consumer that reads the payload pays for its own read, and nothing else is added. A Source → {Sink A, Sink B} pipeline records three copies per element (one write, two reads), and Source → Processor → {Sink A, Sink B} records five.
+
 ## What "Ownership-Aware" Means vs. "Zero-Copy"
 
 Torvyn is deliberately not marketed as "zero-copy." The WebAssembly Component Model imposes real memory isolation between components. Each component has its own linear memory. The host has its own address space. When a component needs to read or transform data, the bytes must exist in that component's linear memory at some point.

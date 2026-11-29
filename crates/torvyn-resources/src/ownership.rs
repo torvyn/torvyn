@@ -15,6 +15,19 @@
 //! - Borrowed → Borrowed (additional borrow)
 //! - Transit → Owned (complete_transfer)
 //! - Any → Freed (force reclaim / shutdown)
+//!
+//! # Shared buffers
+//! Fan-out delivers one buffer to several consumers.
+//! [`share`](crate::ownership::share) records how many holders the buffer
+//! has, without changing its state: it stays `Owned` by its owner, and every
+//! holder releases it through
+//! [`release_to_pool`](crate::ownership::release_to_pool). Each release but
+//! the last retires one holder and leaves the buffer live; the last one
+//! returns it to the pool. While shared, a buffer cannot be transferred here,
+//! and the manager refuses to write or relabel it, which is what keeps every
+//! holder reading the same bytes.
+
+use std::num::NonZeroU32;
 
 use torvyn_types::{BufferHandle, ResourceError, ResourceState};
 
@@ -86,12 +99,62 @@ pub fn borrow_end(
     }
 }
 
+/// Validate and record that a buffer is held by `holders` holders.
+///
+/// A buffer delivered to several consumers is not copied per consumer; each
+/// one holds the same buffer and releases it when it is done. This records how
+/// many releases the buffer must see before it returns to the pool. The state
+/// and owner are unchanged: the buffer stays `Owned` by `caller`.
+///
+/// A buffer is shared once, by its owner, at the point it is handed out —
+/// a holder that only borrows it cannot hand it on. Sharing a buffer that is
+/// already shared would make the holder count ambiguous, so it is refused.
+/// Sharing an unshared buffer with a single holder leaves it as it was.
+///
+/// Preconditions:
+/// - Entry state must be Owned or Borrowed (allocated, and not in transit).
+/// - Caller must be the current owner.
+/// - The buffer must not already be shared.
+///
+/// Postconditions:
+/// - `entry.holders() == holders`.
+///
+/// # WARM PATH — called once per element delivered to more than one stream.
+pub fn share(
+    handle: BufferHandle,
+    entry: &mut ResourceEntry,
+    caller: OwnerId,
+    holders: NonZeroU32,
+) -> error::Result<()> {
+    match entry.state {
+        ResourceState::Owned | ResourceState::Borrowed => {}
+        ResourceState::Pooled => return Err(error::not_allocated(handle)),
+        _ => return Err(error::stale_handle(handle)),
+    }
+
+    if entry.owner != caller {
+        return Err(error::not_owner(
+            handle,
+            &format!("{}", entry.owner),
+            &format!("{}", caller),
+        ));
+    }
+
+    if entry.is_shared() {
+        return Err(error::shared_buffer(handle, entry.holders()));
+    }
+
+    entry.extra_holders = holders.get() - 1;
+    Ok(())
+}
+
 /// Validate and perform an ownership transfer start (Owned → Transit).
 ///
 /// Preconditions:
 /// - Entry state must be Owned.
 /// - Caller must be the current owner.
 /// - No outstanding borrows.
+/// - The buffer is not shared.
 ///
 /// Postconditions:
 /// - State is Transit.
@@ -123,6 +186,12 @@ pub fn begin_transfer(
         return Err(error::borrows_outstanding(handle, entry.borrow_count));
     }
 
+    // A new owner could free or rewrite a buffer the other holders have not
+    // finished reading.
+    if entry.is_shared() {
+        return Err(error::shared_buffer(handle, entry.holders()));
+    }
+
     entry.state = ResourceState::Transit;
     entry.owner = OwnerId::Transit;
     Ok(())
@@ -152,7 +221,21 @@ pub fn complete_transfer(
     Ok(())
 }
 
-/// Validate and perform a release (Owned → Pooled).
+/// What a release did to the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// The last holder released the buffer. It is now `Pooled`, and the
+    /// caller must return its allocation to the pool.
+    Pooled,
+    /// Other holders still share the buffer, so it stays `Owned` and live.
+    Retained {
+        /// How many holders still have to release it.
+        holders: u32,
+    },
+}
+
+/// Validate and perform a release: retire one holder, and return the buffer
+/// to the pool if it was the last (Owned → Pooled).
 ///
 /// Preconditions:
 /// - Entry state must be Owned.
@@ -160,14 +243,17 @@ pub fn complete_transfer(
 /// - No outstanding borrows.
 ///
 /// Postconditions:
-/// - State is Pooled.
+/// - Returns [`Release::Pooled`] and the state is Pooled if no other holder
+///   shared the buffer.
+/// - Otherwise returns [`Release::Retained`], one fewer holder shares it, and
+///   the state is still Owned.
 ///
 /// # WARM PATH
 pub fn release_to_pool(
     handle: BufferHandle,
     entry: &mut ResourceEntry,
     caller: OwnerId,
-) -> error::Result<()> {
+) -> error::Result<Release> {
     if entry.state != ResourceState::Owned {
         return match entry.state {
             ResourceState::Borrowed => Err(error::borrows_outstanding(handle, entry.borrow_count)),
@@ -188,8 +274,15 @@ pub fn release_to_pool(
         return Err(error::borrows_outstanding(handle, entry.borrow_count));
     }
 
+    if entry.is_shared() {
+        entry.extra_holders -= 1;
+        return Ok(Release::Retained {
+            holders: entry.holders(),
+        });
+    }
+
     entry.state = ResourceState::Pooled;
-    Ok(())
+    Ok(Release::Pooled)
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +301,7 @@ mod tests {
             state,
             owner,
             borrow_count: 0,
+            extra_holders: 0,
             buffer_ptr: std::ptr::NonNull::dangling(),
             alloc_size: 320,
             payload_capacity: 256,
@@ -344,7 +438,8 @@ mod tests {
     fn test_release_to_pool_success() {
         let handle = test_handle();
         let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
-        release_to_pool(handle, &mut entry, OwnerId::Host).unwrap();
+        let outcome = release_to_pool(handle, &mut entry, OwnerId::Host).unwrap();
+        assert_eq!(outcome, Release::Pooled);
         assert_eq!(entry.state, ResourceState::Pooled);
     }
 
@@ -410,5 +505,150 @@ mod tests {
         // B releases
         release_to_pool(handle, &mut entry, owner_b).unwrap();
         assert_eq!(entry.state, ResourceState::Pooled);
+    }
+
+    // --- share ---
+
+    fn holders(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("test holder counts are non-zero")
+    }
+
+    #[test]
+    fn an_unshared_buffer_has_one_holder() {
+        let entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        assert_eq!(entry.holders(), 1);
+        assert!(!entry.is_shared());
+    }
+
+    #[test]
+    fn a_shared_buffer_survives_every_release_but_the_last() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        share(handle, &mut entry, OwnerId::Host, holders(3)).unwrap();
+        assert_eq!(entry.holders(), 3);
+
+        assert_eq!(
+            release_to_pool(handle, &mut entry, OwnerId::Host).unwrap(),
+            Release::Retained { holders: 2 }
+        );
+        assert_eq!(entry.state, ResourceState::Owned);
+        assert_eq!(
+            release_to_pool(handle, &mut entry, OwnerId::Host).unwrap(),
+            Release::Retained { holders: 1 }
+        );
+        assert_eq!(entry.state, ResourceState::Owned);
+        assert!(!entry.is_shared());
+
+        assert_eq!(
+            release_to_pool(handle, &mut entry, OwnerId::Host).unwrap(),
+            Release::Pooled
+        );
+        assert_eq!(entry.state, ResourceState::Pooled);
+    }
+
+    #[test]
+    fn sharing_with_one_holder_changes_nothing() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        share(handle, &mut entry, OwnerId::Host, holders(1)).unwrap();
+        assert!(!entry.is_shared());
+        assert_eq!(
+            release_to_pool(handle, &mut entry, OwnerId::Host).unwrap(),
+            Release::Pooled
+        );
+    }
+
+    #[test]
+    fn only_the_owner_can_share_a_buffer() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        let result = share(
+            handle,
+            &mut entry,
+            OwnerId::Component(ComponentId::new(4)),
+            holders(2),
+        );
+        assert!(matches!(result, Err(ResourceError::NotOwner { .. })));
+        assert!(
+            !entry.is_shared(),
+            "a refused share must not change the count"
+        );
+    }
+
+    #[test]
+    fn a_buffer_is_shared_at_most_once() {
+        // The holder count is set where the buffer is handed out. Sharing it
+        // again would leave no way to tell which releases belong to which
+        // share, so the second share is refused and the count kept.
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        share(handle, &mut entry, OwnerId::Host, holders(2)).unwrap();
+
+        let result = share(handle, &mut entry, OwnerId::Host, holders(5));
+        assert_eq!(
+            result.unwrap_err(),
+            ResourceError::SharedBuffer {
+                handle: handle.resource_id(),
+                holders: 2,
+            }
+        );
+        assert_eq!(entry.holders(), 2);
+    }
+
+    #[test]
+    fn a_pooled_buffer_cannot_be_shared() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Pooled, OwnerId::Host);
+        let result = share(handle, &mut entry, OwnerId::Host, holders(2));
+        assert!(matches!(result, Err(ResourceError::NotAllocated { .. })));
+    }
+
+    #[test]
+    fn a_buffer_in_transit_cannot_be_shared() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Transit, OwnerId::Transit);
+        let result = share(handle, &mut entry, OwnerId::Transit, holders(2));
+        assert!(matches!(result, Err(ResourceError::StaleHandle { .. })));
+    }
+
+    #[test]
+    fn a_shared_buffer_cannot_be_transferred() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        share(handle, &mut entry, OwnerId::Host, holders(2)).unwrap();
+
+        let result = begin_transfer(handle, &mut entry, OwnerId::Host);
+        assert!(matches!(
+            result,
+            Err(ResourceError::SharedBuffer { holders: 2, .. })
+        ));
+        assert_eq!(entry.state, ResourceState::Owned);
+        assert_eq!(entry.owner, OwnerId::Host);
+    }
+
+    #[test]
+    fn a_release_by_a_non_owner_does_not_retire_a_holder() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        share(handle, &mut entry, OwnerId::Host, holders(2)).unwrap();
+
+        let result = release_to_pool(handle, &mut entry, OwnerId::Component(ComponentId::new(9)));
+        assert!(matches!(result, Err(ResourceError::NotOwner { .. })));
+        assert_eq!(entry.holders(), 2, "a refused release must not count");
+    }
+
+    #[test]
+    fn a_shared_buffer_with_borrows_outstanding_is_not_released() {
+        let handle = test_handle();
+        let mut entry = test_entry(ResourceState::Owned, OwnerId::Host);
+        share(handle, &mut entry, OwnerId::Host, holders(2)).unwrap();
+        borrow_start(handle, &mut entry, ComponentId::new(1)).unwrap();
+
+        let result = release_to_pool(handle, &mut entry, OwnerId::Host);
+        assert!(matches!(
+            result,
+            Err(ResourceError::BorrowsOutstanding { .. })
+        ));
+        assert_eq!(entry.holders(), 2);
     }
 }

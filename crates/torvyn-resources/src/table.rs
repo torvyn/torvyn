@@ -324,6 +324,7 @@ mod tests {
             state: ResourceState::Owned,
             owner: OwnerId::Host,
             borrow_count: 0,
+            extra_holders: 0,
             buffer_ptr: std::ptr::NonNull::dangling(),
             alloc_size: 320,
             payload_capacity: 256,

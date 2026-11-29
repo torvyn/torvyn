@@ -454,7 +454,13 @@ pub enum ProcessResult {
     /// The processor filtered out the element (no output produced).
     Filtered,
 
-    /// The processor produced multiple output elements (fan-out).
+    /// The processor routed one element to each of several output streams.
+    ///
+    /// This is the routing form, reserved for router components: element `i`
+    /// is delivered to the stage's `i`-th output stream only, and a stage
+    /// with fewer output streams than elements is an error rather than a
+    /// silent drop. It is distinct from fan-out, where a single
+    /// [`ProcessResult::Output`] is delivered to every output stream.
     Multiple(Vec<OutputElement>),
 }
 

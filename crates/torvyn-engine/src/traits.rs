@@ -7,9 +7,11 @@
 //! Both traits use associated types for static dispatch to eliminate
 //! virtual call overhead in the hot path.
 
+use std::num::NonZeroU32;
+
 use async_trait::async_trait;
 use torvyn_security::WasiConfiguration;
-use torvyn_types::{BackpressureSignal, ComponentId, ProcessError};
+use torvyn_types::{BackpressureSignal, BufferHandle, ComponentId, ProcessError};
 
 use crate::error::EngineError;
 use crate::types::{
@@ -210,6 +212,39 @@ pub trait ComponentInvoker: Send + Sync + 'static {
         element: StreamElement,
     ) -> Result<BackpressureSignal, ProcessError>;
 
+    /// Prepare an emitted payload to be delivered to `consumers` consumers.
+    ///
+    /// A stage whose output feeds several streams delivers each element to
+    /// every one of them. The payload is not copied per stream: every
+    /// consumer receives the same buffer, borrows it for its call, and
+    /// releases it when the call returns — which, for a backend that releases
+    /// consumed inputs, is the point the buffer is freed. Before the reactor
+    /// hands one buffer to several consumers it calls this, so that the
+    /// buffer outlives every consumer but the last instead of being freed
+    /// when the first one finishes.
+    ///
+    /// `producer` is the instance that emitted `payload`. The reactor calls
+    /// this only for `consumers > 1`, once per emitted element, before
+    /// delivering it; a single consumer needs nothing.
+    ///
+    /// There is deliberately no default. An implementation that forgot this
+    /// would compile, run linear pipelines correctly, and fail only when one
+    /// buffer reached two consumers — and a wrapping invoker that did not
+    /// forward it would do the same. A backend whose buffers are not released
+    /// by their consumers has nothing to do and returns `Ok(())`.
+    ///
+    /// # WARM PATH — called once per element emitted into a fan-out.
+    ///
+    /// # Errors
+    /// Returns an error if the payload cannot be shared: the reactor then
+    /// fails the flow rather than deliver a buffer that would be freed early.
+    fn share_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+        consumers: NonZeroU32,
+    ) -> Result<(), ProcessError>;
+
     /// Invoke a component's `lifecycle.init` function.
     ///
     /// Called once per component during pipeline startup.
@@ -305,6 +340,15 @@ impl<I: ComponentInvoker> ComponentInvoker for std::sync::Arc<I> {
         (**self).invoke_push(instance, component_id, element).await
     }
 
+    fn share_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+        consumers: NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        (**self).share_payload(producer, payload, consumers)
+    }
+
     async fn invoke_init(
         &self,
         instance: &mut ComponentInstance,
@@ -339,10 +383,6 @@ mod tests {
     // Verify that the trait bounds are correct by checking concrete types
     // satisfy Send + Sync. The actual trait object safety is tested in
     // the mock module.
-    use super::*;
-    use async_trait::async_trait;
-    use std::sync::Arc;
-    use torvyn_types::{BackpressureSignal, ComponentId, ProcessError};
 
     #[test]
     fn test_trait_bounds_compile() {
@@ -350,151 +390,194 @@ mod tests {
         // These are compile-time checks only; no runtime assertion needed.
     }
 
-    /// Trivial invoker that records call counts via shared atomics.
-    /// Used to verify the `Arc<I>: ComponentInvoker` blanket impl forwards
-    /// each method to the inner implementation.
-    struct CountingInvoker {
-        pulls: std::sync::atomic::AtomicU64,
-        processes: std::sync::atomic::AtomicU64,
-        pushes: std::sync::atomic::AtomicU64,
-        inits: std::sync::atomic::AtomicU64,
-        teardowns: std::sync::atomic::AtomicU64,
-    }
+    /// Forwarding through `Arc<I>` is exercised against a mock instance, so
+    /// this needs the `mock` feature. Gating the module rather than the test
+    /// keeps `cargo test -p torvyn-engine` free of dead code under
+    /// `-D warnings`.
+    #[cfg(feature = "mock")]
+    mod arc_forwarding {
+        use super::super::*;
+        use async_trait::async_trait;
+        use std::sync::Arc;
+        use torvyn_types::{BackpressureSignal, ComponentId, ProcessError};
 
-    impl CountingInvoker {
-        fn new() -> Self {
-            Self {
-                pulls: std::sync::atomic::AtomicU64::new(0),
-                processes: std::sync::atomic::AtomicU64::new(0),
-                pushes: std::sync::atomic::AtomicU64::new(0),
-                inits: std::sync::atomic::AtomicU64::new(0),
-                teardowns: std::sync::atomic::AtomicU64::new(0),
+        /// Trivial invoker that records call counts via shared atomics.
+        /// Used to verify the `Arc<I>: ComponentInvoker` blanket impl forwards
+        /// each method to the inner implementation.
+        struct CountingInvoker {
+            pulls: std::sync::atomic::AtomicU64,
+            processes: std::sync::atomic::AtomicU64,
+            pushes: std::sync::atomic::AtomicU64,
+            shares: std::sync::Mutex<Vec<(BufferHandle, u32)>>,
+            inits: std::sync::atomic::AtomicU64,
+            teardowns: std::sync::atomic::AtomicU64,
+        }
+
+        impl CountingInvoker {
+            fn new() -> Self {
+                Self {
+                    pulls: std::sync::atomic::AtomicU64::new(0),
+                    processes: std::sync::atomic::AtomicU64::new(0),
+                    pushes: std::sync::atomic::AtomicU64::new(0),
+                    shares: std::sync::Mutex::new(Vec::new()),
+                    inits: std::sync::atomic::AtomicU64::new(0),
+                    teardowns: std::sync::atomic::AtomicU64::new(0),
+                }
             }
         }
-    }
 
-    #[async_trait]
-    impl ComponentInvoker for CountingInvoker {
-        async fn invoke_pull(
-            &self,
-            _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
-        ) -> Result<Option<crate::types::OutputElement>, ProcessError> {
-            self.pulls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(None)
+        #[async_trait]
+        impl ComponentInvoker for CountingInvoker {
+            async fn invoke_pull(
+                &self,
+                _instance: &mut ComponentInstance,
+                _component_id: ComponentId,
+            ) -> Result<Option<crate::types::OutputElement>, ProcessError> {
+                self.pulls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            }
+
+            async fn invoke_process(
+                &self,
+                _instance: &mut ComponentInstance,
+                _component_id: ComponentId,
+                _element: crate::types::StreamElement,
+            ) -> Result<crate::types::ProcessResult, ProcessError> {
+                self.processes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(crate::types::ProcessResult::Filtered)
+            }
+
+            async fn invoke_push(
+                &self,
+                _instance: &mut ComponentInstance,
+                _component_id: ComponentId,
+                _element: crate::types::StreamElement,
+            ) -> Result<BackpressureSignal, ProcessError> {
+                self.pushes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(BackpressureSignal::Ready)
+            }
+
+            fn share_payload(
+                &self,
+                _producer: &ComponentInstance,
+                payload: BufferHandle,
+                consumers: NonZeroU32,
+            ) -> Result<(), ProcessError> {
+                self.shares
+                    .lock()
+                    .expect("test mutex")
+                    .push((payload, consumers.get()));
+                Ok(())
+            }
+
+            async fn invoke_init(
+                &self,
+                _instance: &mut ComponentInstance,
+                _component_id: ComponentId,
+                _config: &str,
+            ) -> Result<(), ProcessError> {
+                self.inits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+
+            async fn invoke_teardown(
+                &self,
+                _instance: &mut ComponentInstance,
+                _component_id: ComponentId,
+            ) {
+                self.teardowns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
 
-        async fn invoke_process(
-            &self,
-            _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
-            _element: crate::types::StreamElement,
-        ) -> Result<crate::types::ProcessResult, ProcessError> {
-            self.processes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(crate::types::ProcessResult::Filtered)
+        #[tokio::test]
+        async fn test_arc_blanket_forwards_all_methods() {
+            use crate::mock::MockEngine;
+            use crate::WasmEngine;
+
+            let inner = Arc::new(CountingInvoker::new());
+            let arc_invoker: Arc<CountingInvoker> = Arc::clone(&inner);
+
+            // Build a mock instance to call methods against.
+            let engine = MockEngine::new();
+            let compiled = engine.compile_component(b"test").unwrap();
+            let imports = MockEngine::mock_imports();
+            let mut instance = engine
+                .instantiate(
+                    &compiled,
+                    imports,
+                    ComponentId::new(1),
+                    &WasiConfiguration::deny_all(),
+                    &ComponentLimits::inherit(),
+                )
+                .await
+                .unwrap();
+
+            // Use Arc<CountingInvoker> as a ComponentInvoker via the blanket impl.
+            let invoker_via_arc: &dyn ComponentInvoker = &arc_invoker;
+            let _ = invoker_via_arc
+                .invoke_pull(&mut instance, ComponentId::new(1))
+                .await;
+            let _ = invoker_via_arc
+                .invoke_process(
+                    &mut instance,
+                    ComponentId::new(1),
+                    crate::types::StreamElement {
+                        meta: torvyn_types::ElementMeta::new(0, 0, String::new()),
+                        payload: torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(
+                            0, 0,
+                        )),
+                    },
+                )
+                .await;
+            let _ = invoker_via_arc
+                .invoke_push(
+                    &mut instance,
+                    ComponentId::new(1),
+                    crate::types::StreamElement {
+                        meta: torvyn_types::ElementMeta::new(0, 0, String::new()),
+                        payload: torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(
+                            0, 0,
+                        )),
+                    },
+                )
+                .await;
+            let shared = torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(7, 3));
+            invoker_via_arc
+                .share_payload(
+                    &instance,
+                    shared,
+                    NonZeroU32::new(3).expect("three consumers"),
+                )
+                .expect("the counting invoker never fails to share");
+            let _ = invoker_via_arc
+                .invoke_init(&mut instance, ComponentId::new(1), "{}")
+                .await;
+            invoker_via_arc
+                .invoke_teardown(&mut instance, ComponentId::new(1))
+                .await;
+
+            // Each method incremented the shared counter exactly once.
+            assert_eq!(inner.pulls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                inner.processes.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert_eq!(inner.pushes.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                *inner.shares.lock().expect("test mutex"),
+                vec![(shared, 3)],
+                "share_payload must reach the inner invoker with its arguments intact"
+            );
+            assert_eq!(inner.inits.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                inner.teardowns.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
         }
-
-        async fn invoke_push(
-            &self,
-            _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
-            _element: crate::types::StreamElement,
-        ) -> Result<BackpressureSignal, ProcessError> {
-            self.pushes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(BackpressureSignal::Ready)
-        }
-
-        async fn invoke_init(
-            &self,
-            _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
-            _config: &str,
-        ) -> Result<(), ProcessError> {
-            self.inits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn invoke_teardown(
-            &self,
-            _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
-        ) {
-            self.teardowns
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(feature = "mock")]
-    #[tokio::test]
-    async fn test_arc_blanket_forwards_all_methods() {
-        use crate::mock::MockEngine;
-        use crate::WasmEngine;
-
-        let inner = Arc::new(CountingInvoker::new());
-        let arc_invoker: Arc<CountingInvoker> = Arc::clone(&inner);
-
-        // Build a mock instance to call methods against.
-        let engine = MockEngine::new();
-        let compiled = engine.compile_component(b"test").unwrap();
-        let imports = MockEngine::mock_imports();
-        let mut instance = engine
-            .instantiate(
-                &compiled,
-                imports,
-                ComponentId::new(1),
-                &WasiConfiguration::deny_all(),
-                &ComponentLimits::inherit(),
-            )
-            .await
-            .unwrap();
-
-        // Use Arc<CountingInvoker> as a ComponentInvoker via the blanket impl.
-        let invoker_via_arc: &dyn ComponentInvoker = &arc_invoker;
-        let _ = invoker_via_arc
-            .invoke_pull(&mut instance, ComponentId::new(1))
-            .await;
-        let _ = invoker_via_arc
-            .invoke_process(
-                &mut instance,
-                ComponentId::new(1),
-                crate::types::StreamElement {
-                    meta: torvyn_types::ElementMeta::new(0, 0, String::new()),
-                    payload: torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(0, 0)),
-                },
-            )
-            .await;
-        let _ = invoker_via_arc
-            .invoke_push(
-                &mut instance,
-                ComponentId::new(1),
-                crate::types::StreamElement {
-                    meta: torvyn_types::ElementMeta::new(0, 0, String::new()),
-                    payload: torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(0, 0)),
-                },
-            )
-            .await;
-        let _ = invoker_via_arc
-            .invoke_init(&mut instance, ComponentId::new(1), "{}")
-            .await;
-        invoker_via_arc
-            .invoke_teardown(&mut instance, ComponentId::new(1))
-            .await;
-
-        // Each method incremented the shared counter exactly once.
-        assert_eq!(inner.pulls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(
-            inner.processes.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert_eq!(inner.pushes.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(inner.inits.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(
-            inner.teardowns.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
     }
 }

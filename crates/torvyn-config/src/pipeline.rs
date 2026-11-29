@@ -14,7 +14,7 @@
 //! format with `[[flow.*.edges]]` arrays.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ConfigErrors, ConfigParseError};
 use crate::runtime::{BackpressureConfig, ObservabilityConfig, RuntimeConfig, SecurityConfig};
@@ -454,6 +454,49 @@ fn validate_flow(file: &str, name: &str, flow: &FlowDef, errors: &mut ConfigErro
             }
         }
     }
+
+    validate_connectivity(file, name, &prefix, flow, errors);
+}
+
+/// Report every node of a flow that no edge touches.
+///
+/// Such a node can do nothing in any role: a source would feed nothing, and
+/// a processor or a sink would receive nothing. `torvyn link` and `torvyn run`
+/// both reject one; checking here is what lets `torvyn check` report it
+/// first, rather than pass a manifest the commands after it refuse.
+///
+/// A flow with no edges at all is reported once, by `validate_flow`, rather
+/// than once per node.
+///
+/// # COLD PATH — called during pipeline validation.
+fn validate_connectivity(
+    file: &str,
+    name: &str,
+    prefix: &str,
+    flow: &FlowDef,
+    errors: &mut ConfigErrors,
+) {
+    if flow.edges.is_empty() {
+        return;
+    }
+
+    let connected: BTreeSet<&str> = flow
+        .edges
+        .iter()
+        .flat_map(|edge| [edge.from.node.as_str(), edge.to.node.as_str()])
+        .collect();
+    for node_name in flow.nodes.keys() {
+        if !connected.contains(node_name.as_str()) {
+            errors.push(ConfigParseError::semantic(
+                file,
+                &format!("{prefix}.nodes.{node_name}"),
+                &format!("Node '{node_name}' in flow '{name}' is not connected by any edge"),
+                &format!(
+                    "Add a [[{prefix}.edges]] entry from or to '{node_name}', or remove the node."
+                ),
+            ));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +588,64 @@ interface = "torvyn:streaming/source"
 "#;
         let result = PipelineDefinition::from_toml_str(toml_str, "pipeline.toml");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_node_no_edge_touches_is_reported() {
+        let toml_str = r#"
+[flow.main.nodes.source]
+component = "file://./source.wasm"
+interface = "torvyn:streaming/source"
+
+[flow.main.nodes.sink]
+component = "file://./sink.wasm"
+interface = "torvyn:streaming/sink"
+
+[flow.main.nodes.orphan]
+component = "file://./source.wasm"
+interface = "torvyn:streaming/source"
+
+[[flow.main.edges]]
+from = { node = "source", port = "output" }
+to = { node = "sink", port = "input" }
+"#;
+        let errors = PipelineDefinition::from_toml_str(toml_str, "pipeline.toml")
+            .expect_err("an unconnected node must be reported");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].key_path, "flow.main.nodes.orphan");
+        assert_eq!(
+            errors[0].message,
+            "Node 'orphan' in flow 'main' is not connected by any edge"
+        );
+    }
+
+    #[test]
+    fn a_fanned_out_flow_passes_validation() {
+        // One output feeding two sinks is a broadcast, and a valid flow.
+        let toml_str = r#"
+[flow.main.nodes.source]
+component = "file://./source.wasm"
+interface = "torvyn:streaming/source"
+
+[flow.main.nodes.primary]
+component = "file://./sink.wasm"
+interface = "torvyn:streaming/sink"
+
+[flow.main.nodes.audit]
+component = "file://./sink.wasm"
+interface = "torvyn:streaming/sink"
+
+[[flow.main.edges]]
+from = { node = "source", port = "output" }
+to = { node = "primary", port = "input" }
+
+[[flow.main.edges]]
+from = { node = "source", port = "output" }
+to = { node = "audit", port = "input" }
+"#;
+        let def = PipelineDefinition::from_toml_str(toml_str, "pipeline.toml")
+            .expect("a fanned-out flow is valid");
+        assert_eq!(def.flows["main"].edges.len(), 2);
     }
 
     #[test]
