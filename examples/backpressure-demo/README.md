@@ -19,7 +19,7 @@ The fast source produces elements as quickly as possible. The slow sink introduc
 
 ## Prerequisites
 
-- Rust toolchain (1.75+)
+- Rust toolchain (1.91+)
 - `wasm32-wasip2` target: `rustup target add wasm32-wasip2`
 - `cargo-component`: `cargo install cargo-component`
 - Torvyn CLI: `cargo install torvyn-cli`

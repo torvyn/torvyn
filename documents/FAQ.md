@@ -97,7 +97,7 @@ torvyn doctor --fix
 **Example output (failure):**
 ```
   Rust Toolchain
-  ✓ rustc 1.78.0
+  ✓ rustc 1.91.0
   ✗ wasm32-wasip2 target NOT installed
       fix: Run `rustup target add wasm32-wasip2`
   ✓ cargo-component 0.1.0

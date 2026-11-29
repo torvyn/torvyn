@@ -33,7 +33,7 @@ Torvyn components compile to WebAssembly and run inside the Torvyn host runtime.
 
 | Tool | Minimum Version | Purpose |
 |------|----------------|---------|
-| [Rust](https://rustup.rs/) | 1.78 | Component implementation and CLI |
+| [Rust](https://rustup.rs/) | 1.91 | Component implementation and CLI |
 | `wasm32-wasip2` target | — | Compile Rust to Wasm Components |
 | [cargo-component](https://github.com/bytecodealliance/cargo-component) | Latest | Build Wasm components from Cargo projects |
 | Torvyn CLI | 0.1.0 | Project scaffolding, validation, execution |
@@ -91,7 +91,7 @@ Torvyn Doctor
 =============
 
   [PASS] Torvyn CLI .............. v0.1.0
-  [PASS] Rust toolchain .......... rustc 1.78.0
+  [PASS] Rust toolchain .......... rustc 1.91.0
   [PASS] wasm32-wasip2 target .... installed
   [PASS] cargo-component ......... installed
   [PASS] wasm-tools .............. installed

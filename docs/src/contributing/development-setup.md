@@ -8,19 +8,25 @@ You need four things installed before you start.
 
 ### 1. Rust Toolchain
 
-Torvyn requires Rust 1.78 or later and targets the `wasm32-wasip2` compilation target.
+Torvyn pins its toolchain. `rust-toolchain.toml` at the repository root names the exact Rust release the workspace is developed, tested and released with, along with the `clippy` and `rustfmt` components and the `wasm32-wasip2` target. rustup reads that file, so once you are inside the checkout you get the right compiler without choosing one — and because CI resolves its toolchain from the same file, the lints you see locally are the lints CI enforces.
+
+The minimum supported Rust version is **1.91**, declared as `rust-version` in the workspace `Cargo.toml`. That is the floor for *using* Torvyn as a dependency; developing it uses the pinned release, which is newer.
 
 ```bash
 # Install rustup if you do not have it
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# Ensure you are on at least Rust 1.78
-rustup update stable
-rustc --version  # Should print 1.78.0 or later
+# Inside the checkout, install exactly what rust-toolchain.toml names:
+# the pinned compiler, clippy, rustfmt, and the wasm32-wasip2 target.
+rustup toolchain install
 
-# Add the WebAssembly compilation target
-rustup target add wasm32-wasip2
+# Confirm the pin is in force. This prints the pinned release, not your
+# default toolchain, and says which file selected it.
+rustc --version
+rustup show active-toolchain
 ```
+
+Running any cargo command in the checkout installs the pinned toolchain on its own; the explicit `rustup toolchain install` just gets the download out of the way before your first build.
 
 ### 2. wasm-tools
 
@@ -47,7 +53,8 @@ If your platform does not support the install script, see [wasmtime.dev](https:/
 `cargo-component` simplifies building WebAssembly components from Rust. It is the recommended build tool for Torvyn guest components, though it is not required for building the host runtime itself.
 
 ```bash
-cargo install cargo-component
+# Pinned to the version CI uses, so a component that builds here builds there.
+cargo install cargo-component@0.21.1 --locked
 cargo component --version
 ```
 
@@ -180,11 +187,15 @@ If all four commands succeed with no errors and no warnings, your change is read
 
 ### `error[E0658]: use of unstable library feature`
 
-You are on a Rust version older than 1.78. Run `rustup update stable` and try again.
+You are building with a toolchain older than the pin, which usually means something is overriding `rust-toolchain.toml`. Both `cargo +<toolchain>` and the `RUSTUP_TOOLCHAIN` environment variable outrank the file, as does a directory override set with `rustup override set`. Run `rustup show active-toolchain` — it names the toolchain in force and what selected it — then `rustup toolchain install` to install the pinned one.
 
 ### `error: target 'wasm32-wasip2' not found`
 
-The WASI preview 2 target is not installed. Run `rustup target add wasm32-wasip2`.
+`rust-toolchain.toml` names this target, so the pinned toolchain has it. Seeing this means cargo is using a different toolchain: check `rustup show active-toolchain` as above. If you are deliberately building with another toolchain, add the target to it with `rustup target add wasm32-wasip2 --toolchain <toolchain>`.
+
+### Clippy passes locally but the `Lint` job fails
+
+This should no longer happen: CI resolves its toolchain from `rust-toolchain.toml`, so it runs the same clippy you do. If it does happen, the two have come apart — confirm with `rustc --version` locally and against the version the job's "Resolve the toolchain" step prints. The `Future Rust` job is the expected place for a lint from a newer release to show up, and it never blocks a merge.
 
 ### `cargo-component` build fails with version mismatch
 

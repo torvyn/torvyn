@@ -454,4 +454,6 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 
 ## Minimum Supported Rust Version
 
-The current MSRV is **Rust 1.91**. This is enforced in CI and will only be raised in minor or major version bumps, never in patch releases.
+The current MSRV is **Rust 1.91**, declared as `rust-version` in the workspace `Cargo.toml`. CI builds and tests the workspace on exactly that version, so the floor is proven rather than asserted, and it will only be raised in minor or major version bumps, never in patch releases.
+
+Developing Torvyn uses a newer, pinned toolchain: `rust-toolchain.toml` names the release the workspace is built and linted with, and every CI job resolves its toolchain from that file. A `cargo clippy` in a checkout therefore reports the same findings the `Lint` job does. A separate non-blocking job tracks `stable` and `beta` so a lint added by a future release is reported before it can turn CI red.

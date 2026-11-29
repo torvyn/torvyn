@@ -28,7 +28,7 @@ The source emits 20 tokens simulating LLM output. The content filter drops token
 
 ## Prerequisites
 
-- Rust toolchain (1.75+)
+- Rust toolchain (1.91+)
 - `wasm32-wasip2` target: `rustup target add wasm32-wasip2`
 - `cargo-component`: `cargo install cargo-component`
 - Torvyn CLI: `cargo install torvyn-cli`

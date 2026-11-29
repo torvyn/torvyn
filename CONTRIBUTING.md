@@ -38,8 +38,8 @@ Torvyn welcomes contributions in many forms:
 
 ### Prerequisites
 
-- **Rust toolchain:** Install via [rustup](https://rustup.rs/). Torvyn targets the latest stable Rust release. The current minimum supported Rust version (MSRV) is 1.78.
-- **Wasm target:** Install the WebAssembly compilation target.
+- **Rust toolchain:** Install via [rustup](https://rustup.rs/). The repository pins its toolchain in `rust-toolchain.toml`, so rustup selects that compiler the first time you run cargo inside the checkout, and installs `clippy`, `rustfmt` and the `wasm32-wasip2` target along with it. CI resolves its toolchain from the same file, so `cargo clippy` locally reports the lints CI enforces rather than the lints your default toolchain happens to know.
+- **Minimum supported Rust version:** 1.91, declared as `rust-version` in the workspace `Cargo.toml`. This is the floor the `MSRV Check` job builds and tests against; it is separate from the pinned toolchain, which is newer.
 - **Wasmtime:** The host runtime embeds Wasmtime, which is pulled as a Cargo dependency. No separate installation is required.
 - **cargo-component:** Required for building WebAssembly components from Rust source.
 
@@ -49,15 +49,19 @@ Torvyn welcomes contributions in many forms:
 # Install Rust (if not already installed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# Add the Wasm target
-rustup target add wasm32-wasip2
-
-# Install cargo-component for building Wasm components
-cargo install cargo-component
-
 # Clone the repository
 git clone https://github.com/torvyn/torvyn.git
 cd torvyn
+
+# Install the pinned toolchain, with the components and Wasm target that
+# rust-toolchain.toml names. Running cargo in the checkout does this on its
+# own; doing it explicitly keeps the first build from stopping to download a
+# compiler.
+rustup toolchain install
+
+# Install cargo-component for building Wasm components. Pinned to the version
+# CI uses, so a component that builds here builds there.
+cargo install cargo-component@0.21.1 --locked
 
 # Build the entire workspace
 cargo build --workspace

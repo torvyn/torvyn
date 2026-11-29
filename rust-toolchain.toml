@@ -1,0 +1,27 @@
+# The toolchain this workspace is developed, tested and released with.
+#
+# Pinned deliberately, and pinned in one place. Every job in CI resolves its
+# toolchain from this file (see `.github/actions/rust-toolchain`), so a local
+# `cargo clippy` runs the same compiler, and therefore the same lints, that CI
+# will run. Without the pin the two drift apart the moment Rust ships a
+# release: `RUSTFLAGS: -D warnings` is set workspace-wide in CI, so a lint that
+# is merely new in a stable release becomes a build failure that no local check
+# can reproduce. That is not hypothetical — it is what happened when 1.98 split
+# `clippy::unused_async` into `clippy::unused_async_trait_impl`.
+#
+# Raising the channel is a deliberate change, not routine maintenance: run the
+# full gate locally on the new version first, because a new stable release may
+# carry lints this workspace has not seen. The non-blocking `Future Rust` job
+# reports when the next stable or beta would fail, so a bump can be prepared
+# before it is forced.
+#
+# `components` and `targets` are part of the pin. CI installs exactly what this
+# file names, so no job can quietly come to depend on a component contributors
+# do not have, and `wasm32-wasip2` is present wherever components are built.
+#
+# `tests/integration/tests/test_toolchain_pin.rs` holds this file, the MSRV in
+# `Cargo.toml`, and the workflows in agreement.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-wasip2"]

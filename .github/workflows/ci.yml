@@ -9,8 +9,16 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # The oldest Rust the workspace claims to support. `rust-version` in
+  # Cargo.toml is the claim this enforces; `test_toolchain_pin.rs` fails if the
+  # two disagree, so the claim cannot drift away from what CI proves.
   MSRV: "1.91.0"
 
+# Every job below installs its toolchain through `.github/actions/rust-toolchain`,
+# which reads `rust-toolchain.toml`. Nothing here names a Rust version except
+# the two jobs whose purpose is another version: `msrv` and `future-rust`.
+# Adding `dtolnay/rust-toolchain@stable` to a job would reintroduce a floating
+# toolchain, which `test_toolchain_pin.rs` rejects.
 jobs:
   lint:
     name: Lint
@@ -18,9 +26,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # clippy and rustfmt come from the pin, so the lints CI enforces are the
+      # lints a contributor's `cargo clippy` reports.
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -28,25 +36,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: Test (${{ matrix.os }}, ${{ matrix.rust }})
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        rust: [stable]
-        include:
-          - os: ubuntu-latest
-            rust: "1.91.0"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust }}
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os }}-${{ matrix.rust }}
+          key: ${{ matrix.os }}
       - name: Run tests
         run: cargo test --workspace
 
@@ -56,7 +58,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Run integration tests
         run: cargo test -p torvyn-integration-tests
@@ -71,9 +73,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install wasm32-wasip2 target
-        run: rustup target add wasm32-wasip2
+      # `wasm32-wasip2` is part of the pin, so there is no separate
+      # `rustup target add` step here to fall out of step with it. The exported
+      # RUSTUP_TOOLCHAIN also reaches the scaffolded projects this job builds
+      # in temporary directories, which no in-tree toolchain file governs.
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasm-e2e
@@ -95,9 +99,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install wasm32-wasip2 target
-        run: rustup target add wasm32-wasip2
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasm-polyglot-e2e
@@ -146,7 +148,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Build docs
         run: cargo doc --workspace --no-deps
@@ -159,7 +161,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # `llvm-tools-preview` is additive rather than part of the pin: only this
+      # job needs it, and contributors should not install it to build.
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
@@ -178,10 +182,15 @@ jobs:
   msrv:
     name: MSRV Check
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      # Deliberately not the pinned toolchain: this job exists to prove the
+      # workspace still builds and passes on the oldest Rust it claims to
+      # support. The override matters — a checkout contains
+      # `rust-toolchain.toml`, which would otherwise win over the version
+      # installed here and quietly turn this into a second run of the pin.
+      - uses: ./.github/actions/rust-toolchain
         with:
           toolchain: ${{ env.MSRV }}
       - uses: Swatinem/rust-cache@v2
@@ -189,6 +198,47 @@ jobs:
           key: msrv
       - name: Check MSRV
         run: cargo check --workspace
+      # This was a `1.91.0` entry in the test matrix. The toolchain pin would
+      # have turned that entry into a second run of the pinned toolchain, so it
+      # moved here, where the MSRV is named once and overridden explicitly.
+      # `cargo check` runs first because it fails faster on a compile error.
+      - name: Run tests on the MSRV
+        run: cargo test --workspace
+
+  future-rust:
+    name: Future Rust (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Never blocks a merge, by design. Its job is to say "the next release will
+    # break this" while there is still time to act — which is exactly what was
+    # missing. Rust 1.98 split `clippy::unused_async` into
+    # `clippy::unused_async_trait_impl`, `-D warnings` turned the new lint into
+    # a failure, and the first anyone heard of it was CI going red on a commit
+    # that had not touched the code. Pinning stops that; this job is how the
+    # pin gets raised on purpose rather than under pressure.
+    #
+    # When this goes red: reproduce with `rustup toolchain install beta` and
+    # `cargo +beta clippy --workspace --all-targets -- -D warnings`, fix the
+    # findings, and only then raise `channel` in `rust-toolchain.toml`.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [stable, beta]
+    steps:
+      - uses: actions/checkout@v4
+      # Overrides the pin on purpose, which is the whole point of the job.
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: ${{ matrix.channel }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: future-${{ matrix.channel }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   benchmark:
     name: Benchmark
@@ -200,13 +250,11 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       # The real-Wasm arms run `cargo component`-built guests, so this job
-      # needs the same component toolchain as the `wasm-e2e` job. Without it
-      # the integration crate's build.rs skips the fixtures and the
+      # needs `wasm32-wasip2`, which the pin provides. Without it the
+      # integration crate's build.rs skips the fixtures and the
       # `--features real-wasm` benchmarks cannot run.
-      - name: Install wasm32-wasip2 target
-        run: rustup target add wasm32-wasip2
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           key: benchmark

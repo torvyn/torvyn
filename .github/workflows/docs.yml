@@ -32,8 +32,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The pinned toolchain, not a floating one: this job builds rustdoc
+      # with `-D warnings`, so it fails the same way the lint job does when a
+      # release adds a lint.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/rust-toolchain
 
       - name: Cache Cargo registry and build
         uses: actions/cache@v4

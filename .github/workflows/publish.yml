@@ -17,9 +17,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # The pinned toolchain. A release must be validated with the toolchain
+      # the workspace is developed against, not with whatever stable happens to
+      # be current on the day the tag is pushed; clippy and rustfmt come from
+      # the pin.
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
@@ -43,7 +45,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
 
       - name: Publish torvyn-types

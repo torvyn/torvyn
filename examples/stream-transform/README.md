@@ -20,7 +20,7 @@ The source emits JSON user events. The transform processor renames the `"user"` 
 
 ## Prerequisites
 
-- Rust toolchain (1.75+)
+- Rust toolchain (1.91+)
 - `wasm32-wasip2` target: `rustup target add wasm32-wasip2`
 - `cargo-component`: `cargo install cargo-component`
 - Torvyn CLI: `cargo install torvyn-cli`

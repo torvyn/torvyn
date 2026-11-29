@@ -1,0 +1,148 @@
+name: "Rust toolchain"
+description: >-
+  Installs the toolchain pinned by rust-toolchain.toml and makes it the one
+  every cargo invocation in the job uses, including invocations outside this
+  workspace.
+
+# Why this exists rather than `dtolnay/rust-toolchain@stable` in each job:
+#
+#   * `@stable` floats. The workspace sets `RUSTFLAGS: -D warnings`, so a lint
+#     that is new in a stable release arrives as a build failure on a commit
+#     that did not change, and no local check reproduces it until the
+#     contributor happens to be on the same release as the runner.
+#   * `rust-toolchain.toml` alone is not enough. It governs cargo invocations
+#     made inside the workspace, but a job that installs its toolchain with an
+#     explicit version still leaves the rustup *default* floating, and cargo
+#     runs outside the workspace — the scaffold tests build generated projects
+#     in temporary directories — pick up that default. Exporting
+#     RUSTUP_TOOLCHAIN closes the gap: it outranks both the file and the
+#     default, so one version governs the whole job.
+#   * Pinning in each workflow instead would put the version in ten places.
+#     Reading the file keeps it in one, and a job cannot drift from the version
+#     contributors actually build with.
+
+inputs:
+  toolchain:
+    description: >-
+      Install this toolchain instead of the pinned one. Set it only for a job
+      whose purpose is another version — the MSRV check, or the non-blocking
+      job that looks ahead to the next release. An override bypasses the file
+      entirely, so such a job must name the components and targets it needs.
+    required: false
+    default: ""
+  components:
+    description: >-
+      Extra components, comma-separated. Added to those the pin names, or the
+      only ones installed when `toolchain` overrides the pin.
+    required: false
+    default: ""
+  targets:
+    description: >-
+      Extra targets, comma-separated. Added to those the pin names, or the only
+      ones installed when `toolchain` overrides the pin.
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: "The toolchain that was installed."
+    value: ${{ steps.resolve.outputs.toolchain }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      name: Resolve the toolchain
+      shell: bash
+      env:
+        PIN_FILE: ${{ github.workspace }}/rust-toolchain.toml
+        OVERRIDE: ${{ inputs.toolchain }}
+        EXTRA_COMPONENTS: ${{ inputs.components }}
+        EXTRA_TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+
+        # Read one key out of the flat `[toolchain]` table. The file is small
+        # and written by hand, so matching the key is enough; CI should not
+        # install a TOML parser to read three lines. `exit` after the first
+        # match keeps this out of a pipeline, where sed closing early under
+        # `pipefail` would be reported as a failure.
+        pin_value() {
+          awk -v key="$1" '
+            $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+              sub("^[^=]*=[[:space:]]*", "")
+              sub("[[:space:]]*#.*$", "")
+              print
+              exit
+            }
+          ' "$PIN_FILE"
+        }
+
+        # A TOML array of strings reduced to the comma-separated list that
+        # dtolnay/rust-toolchain accepts.
+        pin_list() {
+          pin_value "$1" | tr -d '[]" '
+        }
+
+        if [ -n "$OVERRIDE" ]; then
+          toolchain="$OVERRIDE"
+          components="$EXTRA_COMPONENTS"
+          targets="$EXTRA_TARGETS"
+          echo "Overriding the pin on purpose: $toolchain"
+        else
+          if [ ! -f "$PIN_FILE" ]; then
+            echo "::error::rust-toolchain.toml is missing, so there is no pinned toolchain to install. Restore it, or pass a \`toolchain\` to this action deliberately." >&2
+            exit 1
+          fi
+
+          toolchain=$(pin_value channel | tr -d '" ')
+          if [ -z "$toolchain" ]; then
+            echo "::error file=rust-toolchain.toml::no [toolchain] channel is declared" >&2
+            exit 1
+          fi
+
+          components=$(pin_list components)
+          targets=$(pin_list targets)
+
+          # Extras are additive, so a job can ask for a component the pin does
+          # not name — `llvm-tools-preview` for coverage — without that
+          # component becoming part of what every contributor installs.
+          if [ -n "$EXTRA_COMPONENTS" ]; then
+            components="${components:+$components,}$EXTRA_COMPONENTS"
+          fi
+          if [ -n "$EXTRA_TARGETS" ]; then
+            targets="${targets:+$targets,}$EXTRA_TARGETS"
+          fi
+
+          echo "Pinned by rust-toolchain.toml: $toolchain"
+        fi
+
+        echo "  components: ${components:-(none)}"
+        echo "  targets:    ${targets:-(none)}"
+
+        {
+          echo "toolchain=$toolchain"
+          echo "components=$components"
+          echo "targets=$targets"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Install it
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.resolve.outputs.toolchain }}
+        components: ${{ steps.resolve.outputs.components }}
+        targets: ${{ steps.resolve.outputs.targets }}
+
+    - name: Use it for every cargo invocation in this job
+      shell: bash
+      env:
+        RESOLVED: ${{ steps.resolve.outputs.toolchain }}
+      run: |
+        set -euo pipefail
+        # RUSTUP_TOOLCHAIN outranks rust-toolchain.toml and the rustup default,
+        # which is what makes this exact. It also protects a job that overrides
+        # the pin: without it, the file in the checkout would quietly win and
+        # the MSRV job would re-test the pinned toolchain instead.
+        echo "RUSTUP_TOOLCHAIN=$RESOLVED" >> "$GITHUB_ENV"
+        rustc --version
+        cargo --version

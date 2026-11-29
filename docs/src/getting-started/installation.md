@@ -10,7 +10,7 @@ Torvyn components are compiled to WebAssembly using the Rust toolchain. You need
 
 ### Rust Toolchain
 
-Torvyn requires **Rust 1.78 or later** (the minimum supported Rust version). The `wasm32-wasip2` compilation target must be available.
+Torvyn requires **Rust 1.91 or later** (the minimum supported Rust version). The `wasm32-wasip2` compilation target must be available.
 
 If you do not have Rust installed, use [rustup](https://rustup.rs/):
 
@@ -28,7 +28,7 @@ Verify your Rust version:
 
 ```bash
 rustc --version
-# Expected: rustc 1.78.0 or later
+# Expected: rustc 1.91.0 or later
 ```
 
 ### cargo-component
@@ -130,7 +130,7 @@ Expected output when everything is correctly installed:
     ✓ torvyn 0.1.0 (up to date)
 
   Rust Toolchain
-    ✓ rustc 1.78.0 (or later)
+    ✓ rustc 1.91.0 (or later)
     ✓ wasm32-wasip2 target installed
     ✓ cargo-component installed
 
@@ -181,7 +181,7 @@ rustup update stable
 rustup target add wasm32-wasip2
 ```
 
-The `wasm32-wasip2` target requires Rust 1.78 or later.
+The `wasm32-wasip2` target requires Rust 1.91 or later, the same floor as the rest of Torvyn.
 
 ### `cargo-component` build failures
 

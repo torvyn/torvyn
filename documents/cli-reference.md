@@ -1148,15 +1148,15 @@ torvyn doctor --fix
 
 ```
   Torvyn CLI
-✓ torvyn 0.1.0 (up to date)
+✓ torvyn 0.1.1 (up to date)
 
   Rust Toolchain
-✓ rustc rustc 1.82.0 (f6e511eec 2024-10-15)
+✓ rustc rustc 1.98.1 (48a229cea 2026-09-01)
 ✓ wasm32-wasip2 target installed
-✓ cargo-component cargo-component 0.16.0
+✓ cargo-component cargo-component-component 0.21.1
 
   WebAssembly Tools
-✓ wasm-tools wasm-tools 1.219.1
+✓ wasm-tools wasm-tools 1.248.0
 
   Project
 ✓ Torvyn.toml found
@@ -1168,12 +1168,12 @@ torvyn doctor --fix
 
 ```
   Rust Toolchain
-✓ rustc rustc 1.82.0 (f6e511eec 2024-10-15)
+✓ rustc rustc 1.98.1 (48a229cea 2026-09-01)
 ✗ wasm32-wasip2 target NOT installed
 
       fix: Run `rustup target add wasm32-wasip2`
 
-  2 error(s), 0 warning(s). Run `torvyn doctor --fix` to attempt automatic repair.
+  1 error(s), 0 warning(s). Run `torvyn doctor --fix` to attempt automatic repair.
 ```
 
 **JSON:**
@@ -1188,7 +1188,7 @@ torvyn doctor --fix
         "category": "Torvyn CLI",
         "name": "torvyn",
         "passed": true,
-        "detail": "0.1.0 (up to date)",
+        "detail": "0.1.1 (up to date)",
         "fix": null
       },
       {
