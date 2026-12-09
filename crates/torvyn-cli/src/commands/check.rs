@@ -192,6 +192,25 @@ pub async fn execute(
                 });
             }
 
+            // Capability grants become each node's sandbox when `run` builds
+            // the pipeline, and a grant it cannot turn into one fails the run.
+            // Validate them the same way here, so "Capability declarations
+            // consistent" below is something this command has checked.
+            for invalid in crate::commands::invalid_grants(&manifest.security) {
+                diagnostics.push(CheckDiagnostic {
+                    severity: "error".into(),
+                    code: invalid.code().into(),
+                    message: invalid.message(),
+                    location: Some(manifest_path.display().to_string()),
+                    help: Some(
+                        "Capabilities are written '<domain>:<action>[:<scope>]', as in \
+                         'stdio:stdout', 'filesystem:read:/data/input', or \
+                         'network:tcp-connect:192.0.2.10:443'."
+                            .into(),
+                    ),
+                });
+            }
+
             // The flow section is held as raw TOML on the manifest, so nothing
             // above has looked inside it. `torvyn run` deserializes and
             // validates it and will reject what this command passed — then
@@ -266,7 +285,8 @@ pub async fn execute(
             message: "No WIT contracts found to validate".into(),
             location: Some(project_dir.display().to_string()),
             help: Some(
-                "Expected a wit/ directory at the project root, or one inside each directory a                  [[component]] entry points at. Without contracts there is nothing to check."
+                "Expected a wit/ directory at the project root, or one inside each directory a \
+                 [[component]] entry points at. Without contracts there is nothing to check."
                     .into(),
             ),
         });

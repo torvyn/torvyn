@@ -834,6 +834,16 @@ pub mod real_wasm {
         fixture_path(option_env!("TORVYN_ECHO_SINK_WASM"), "echo-sink")
     }
 
+    /// Absolute path to the compiled `net-probe` component, which performs
+    /// one network operation per `lifecycle.init` call and reports whether
+    /// the sandbox allowed it.
+    ///
+    /// # Panics
+    /// Panics if `build.rs` could not build the fixture.
+    pub fn net_probe_wasm() -> &'static str {
+        fixture_path(option_env!("TORVYN_NET_PROBE_WASM"), "net-probe")
+    }
+
     /// Absolute path to the compiled `go-echo-source` component (TinyGo).
     ///
     /// # Panics

@@ -9,8 +9,10 @@
 
 use crate::audit::{AuditEvent, AuditEventKind, AuditSeverity, AuditSinkHandle};
 use crate::capability::{Capability, CapabilityParseError};
+use crate::network::{NetworkPolicy, NetworkScopeError};
 use crate::resolver::ResolvedCapabilitySet;
 use crate::tenant::TenantId;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use torvyn_types::ComponentId;
@@ -198,13 +200,14 @@ pub struct WasiConfiguration {
     pub allow_stdout: bool,
     /// Allow stderr.
     pub allow_stderr: bool,
-    /// Allow network access (TCP connect).
-    pub allow_tcp_connect: bool,
-    /// Allow network access (TCP listen).
-    pub allow_tcp_listen: bool,
-    /// Allow UDP access.
-    pub allow_udp: bool,
+    /// The addresses the component may bind, connect to, and send to, from
+    /// its `network:tcp-connect`, `network:tcp-listen`, and `network:udp`
+    /// grants. Deny-all unless one of those is granted.
+    pub network: NetworkPolicy,
     /// Allow HTTP outgoing.
+    ///
+    /// Recorded from a `network:http-outgoing` grant. `wasi:http` is not
+    /// provided to components yet, so this flag grants nothing on its own.
     pub allow_http_outgoing: bool,
 }
 
@@ -220,9 +223,7 @@ impl WasiConfiguration {
             allow_environment: false,
             allow_stdout: false,
             allow_stderr: false,
-            allow_tcp_connect: false,
-            allow_tcp_listen: false,
-            allow_udp: false,
+            network: NetworkPolicy::deny_all(),
             allow_http_outgoing: false,
         }
     }
@@ -234,8 +235,15 @@ impl WasiConfiguration {
     /// # Postconditions
     /// - Only capabilities present in `resolved` are enabled.
     /// - Filesystem preopens are created for each granted path scope.
-    pub fn from_resolved(resolved: &ResolvedCapabilitySet) -> Self {
+    /// - Network access is exactly what the socket grants' scopes allow.
+    ///
+    /// # Errors
+    /// Returns [`NetworkScopeError`] if a socket grant's scope names a host
+    /// the sandbox cannot enforce. Such a grant used to open the whole
+    /// network; it is refused instead.
+    pub fn from_resolved(resolved: &ResolvedCapabilitySet) -> Result<Self, NetworkScopeError> {
         let mut config = Self::deny_all();
+        config.network = NetworkPolicy::from_capabilities(resolved.capabilities())?;
         let mut preopened_dirs = Vec::new();
 
         for cap in resolved.capabilities() {
@@ -264,9 +272,10 @@ impl WasiConfiguration {
                         });
                     }
                 }
-                Capability::TcpConnect { .. } => config.allow_tcp_connect = true,
-                Capability::TcpListen { .. } => config.allow_tcp_listen = true,
-                Capability::UdpAccess { .. } => config.allow_udp = true,
+                // Socket grants are already in `config.network`.
+                Capability::TcpConnect { .. }
+                | Capability::TcpListen { .. }
+                | Capability::UdpAccess { .. } => {}
                 Capability::HttpOutgoing { .. } => config.allow_http_outgoing = true,
                 Capability::WallClock => config.allow_wall_clock = true,
                 Capability::MonotonicClock => config.allow_monotonic_clock = true,
@@ -281,7 +290,7 @@ impl WasiConfiguration {
         }
 
         config.preopened_dirs = preopened_dirs;
-        config
+        Ok(config)
     }
 
     /// Build a WASI configuration from a list of capability grant strings —
@@ -295,24 +304,86 @@ impl WasiConfiguration {
     ///
     /// # COLD PATH — called once per component during topology construction.
     ///
+    /// This is the one place a manifest's grants become a sandbox, so it is
+    /// also how `torvyn check` and `torvyn link` validate them: a grant they
+    /// accept is a grant `torvyn run` can enforce.
+    ///
     /// # Errors
-    /// Returns [`CapabilityParseError`] for the first grant string that is not
-    /// a valid capability. Capabilities use the canonical
-    /// `<domain>:<action>[:<scope>]` form (see [`Capability`]'s `FromStr`).
-    pub fn from_grant_strings<S: AsRef<str>>(grants: &[S]) -> Result<Self, CapabilityParseError> {
+    /// Returns [`GrantError::Invalid`] for the first grant string that is not
+    /// a valid capability — capabilities use the canonical
+    /// `<domain>:<action>[:<scope>]` form (see [`Capability`]'s `FromStr`) —
+    /// and [`GrantError::Unenforceable`] for a socket grant whose scope names
+    /// a host rather than an address.
+    pub fn from_grant_strings<S: AsRef<str>>(grants: &[S]) -> Result<Self, GrantError> {
         let capabilities = grants
             .iter()
             .map(|grant| grant.as_ref().parse::<Capability>())
             .collect::<Result<Vec<Capability>, _>>()?;
         Ok(Self::from_resolved(&ResolvedCapabilitySet::new(
             capabilities,
-        )))
+        ))?)
     }
 }
 
 impl Default for WasiConfiguration {
     fn default() -> Self {
         Self::deny_all()
+    }
+}
+
+/// Why a manifest's capability grants cannot become a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantError {
+    /// A grant is not a valid capability string.
+    Invalid(CapabilityParseError),
+    /// A grant is valid, but the sandbox cannot enforce its scope.
+    Unenforceable(NetworkScopeError),
+}
+
+impl GrantError {
+    /// The code this error is reported under, as its message begins
+    /// `[<code>]`.
+    ///
+    /// For reporting that carries the code apart from the message, such as a
+    /// diagnostic list or JSON output.
+    pub fn code(&self) -> &'static str {
+        match self {
+            GrantError::Invalid(CapabilityParseError::InvalidFormat { .. }) => "E0510",
+            GrantError::Invalid(CapabilityParseError::MissingScope { .. }) => "E0511",
+            GrantError::Invalid(CapabilityParseError::UnknownCapability { .. }) => "E0512",
+            GrantError::Invalid(CapabilityParseError::InvalidScope { .. }) => "E0513",
+            GrantError::Unenforceable(_) => "E0532",
+        }
+    }
+}
+
+impl fmt::Display for GrantError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GrantError::Invalid(e) => e.fmt(f),
+            GrantError::Unenforceable(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for GrantError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            GrantError::Invalid(e) => Some(e),
+            GrantError::Unenforceable(e) => Some(e),
+        }
+    }
+}
+
+impl From<CapabilityParseError> for GrantError {
+    fn from(e: CapabilityParseError) -> Self {
+        GrantError::Invalid(e)
+    }
+}
+
+impl From<NetworkScopeError> for GrantError {
+    fn from(e: NetworkScopeError) -> Self {
+        GrantError::Unenforceable(e)
     }
 }
 
@@ -431,7 +502,12 @@ impl SandboxConfigurator for DefaultSandboxConfigurator {
         }
 
         // Generate WASI configuration
-        let wasi_config = WasiConfiguration::from_resolved(&result.resolved);
+        let wasi_config = WasiConfiguration::from_resolved(&result.resolved).map_err(|e| {
+            crate::error::SandboxError::WasiConfigFailed {
+                component_id,
+                reason: e.to_string(),
+            }
+        })?;
 
         // Log successful resolution
         let cap_strings: Vec<String> = result
@@ -472,6 +548,7 @@ mod tests {
     use super::*;
     use crate::capability::{Capability, CapabilityParseError, NetScope, PathScope};
     use crate::manifest::{ComponentCapabilities, OperatorGrants};
+    use crate::network::SocketUse;
 
     #[test]
     fn test_wasi_config_deny_all() {
@@ -485,7 +562,7 @@ mod tests {
     fn test_wasi_config_from_resolved_clocks() {
         let resolved =
             ResolvedCapabilitySet::new(vec![Capability::WallClock, Capability::MonotonicClock]);
-        let config = WasiConfiguration::from_resolved(&resolved);
+        let config = WasiConfiguration::from_resolved(&resolved).unwrap();
         assert!(config.allow_wall_clock);
         assert!(config.allow_monotonic_clock);
         assert!(!config.allow_stdout);
@@ -509,10 +586,10 @@ mod tests {
         ])
         .expect("canonical grant strings must parse");
 
-        assert!(config.allow_tcp_connect);
+        assert!(config.network.allows_tcp());
         assert!(config.allow_environment);
         assert!(config.allow_stdout);
-        assert!(!config.allow_udp);
+        assert!(!config.network.allows_udp());
         // The read and write paths collapse onto the matching preopens.
         assert!(config
             .preopened_dirs
@@ -530,9 +607,66 @@ mod tests {
         let err = WasiConfiguration::from_grant_strings(&["network:egress:*"]).unwrap_err();
         assert!(matches!(
             err,
-            CapabilityParseError::UnknownCapability { .. }
-                | CapabilityParseError::InvalidFormat { .. }
+            GrantError::Invalid(CapabilityParseError::UnknownCapability { .. })
         ));
+    }
+
+    #[test]
+    fn a_scoped_network_grant_is_not_the_whole_network() {
+        // The defect: every network grant became "network on", whatever its
+        // scope said, so these two configurations were identical.
+        let scoped =
+            WasiConfiguration::from_grant_strings(&["network:tcp-connect:192.0.2.10:443"]).unwrap();
+        let unscoped = WasiConfiguration::from_grant_strings(&["network:tcp-connect"]).unwrap();
+        assert_ne!(scoped, unscoped);
+
+        let outside = "192.0.2.10:80".parse().unwrap();
+        assert!(!scoped.network.permits(outside, SocketUse::TcpConnect));
+        assert!(unscoped.network.permits(outside, SocketUse::TcpConnect));
+    }
+
+    #[test]
+    fn a_grant_with_a_malformed_scope_is_invalid() {
+        let err = WasiConfiguration::from_grant_strings(&["network:tcp-connect:192.0.2.10:99999"])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GrantError::Invalid(CapabilityParseError::InvalidScope { .. })
+        ));
+        assert!(err.to_string().contains("E0513"), "{err}");
+    }
+
+    #[test]
+    fn each_grant_error_reports_the_code_its_message_carries() {
+        for grant in [
+            "stdio",
+            "filesystem:read",
+            "network:egress",
+            "network:tcp-connect:192.0.2.10:0",
+            "network:tcp-connect:api.example.com",
+        ] {
+            let err = WasiConfiguration::from_grant_strings(&[grant]).unwrap_err();
+            assert!(
+                err.to_string().starts_with(&format!("[{}] ", err.code())),
+                "{grant}: code {} but message '{err}'",
+                err.code()
+            );
+        }
+    }
+
+    #[test]
+    fn a_grant_scoped_to_a_host_name_is_unenforceable() {
+        let err = WasiConfiguration::from_grant_strings(&[
+            "stdio:stdout",
+            "network:tcp-connect:api.example.com:443",
+        ])
+        .unwrap_err();
+        let GrantError::Unenforceable(scope) = &err else {
+            panic!("expected an unenforceable scope, got {err}");
+        };
+        assert_eq!(scope.host, "api.example.com");
+        assert!(err.to_string().contains("E0532"), "{err}");
+        assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]
@@ -545,7 +679,7 @@ mod tests {
                 path: PathScope::new("/data/output"),
             },
         ]);
-        let config = WasiConfiguration::from_resolved(&resolved);
+        let config = WasiConfiguration::from_resolved(&resolved).unwrap();
         assert_eq!(config.preopened_dirs.len(), 2);
         assert!(config.preopened_dirs[0].read);
         assert!(!config.preopened_dirs[0].write);
@@ -562,7 +696,7 @@ mod tests {
                 path: PathScope::new("/data"),
             },
         ]);
-        let config = WasiConfiguration::from_resolved(&resolved);
+        let config = WasiConfiguration::from_resolved(&resolved).unwrap();
         assert_eq!(config.preopened_dirs.len(), 1);
         assert!(config.preopened_dirs[0].read);
         assert!(config.preopened_dirs[0].write);
@@ -578,11 +712,45 @@ mod tests {
                 scope: NetScope::unrestricted(),
             },
         ]);
-        let config = WasiConfiguration::from_resolved(&resolved);
-        assert!(config.allow_tcp_connect);
+        let config = WasiConfiguration::from_resolved(&resolved).unwrap();
+        assert!(config.network.allows_tcp());
         assert!(config.allow_http_outgoing);
-        assert!(!config.allow_tcp_listen);
-        assert!(!config.allow_udp);
+        assert!(!config.network.allows_udp());
+        let any_peer = "203.0.113.7:443".parse().unwrap();
+        assert!(config.network.permits(any_peer, SocketUse::TcpConnect));
+        assert!(!config.network.permits(any_peer, SocketUse::TcpBind));
+    }
+
+    #[test]
+    fn test_sandbox_configurator_refuses_an_unenforceable_scope() {
+        let scoped = Capability::TcpConnect {
+            scope: "network:tcp-connect:api.example.com:443"
+                .parse::<Capability>()
+                .map(|c| match c {
+                    Capability::TcpConnect { scope } => scope,
+                    other => panic!("parsed as {other:?}"),
+                })
+                .unwrap(),
+        };
+        let caps = ComponentCapabilities::new(vec![scoped.clone()], vec![]);
+        let grants = OperatorGrants::new(vec![scoped]);
+
+        let result = DefaultSandboxConfigurator.configure(
+            ComponentId::new(1),
+            TenantId::default_tenant(),
+            &caps,
+            &grants,
+            ResourceBudget::default(),
+            CpuBudget::default(),
+            AuditSinkHandle::noop(),
+        );
+        match result {
+            Err(crate::error::SandboxError::WasiConfigFailed { reason, .. }) => {
+                assert!(reason.contains("E0532"), "{reason}");
+            }
+            Err(other) => panic!("expected a WASI configuration failure, got {other}"),
+            Ok(_) => panic!("a host-name scope must not produce a sandbox"),
+        }
     }
 
     #[test]

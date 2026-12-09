@@ -143,19 +143,19 @@ A component that exhausts its fuel traps, which the runtime reports as `deadline
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `default_capability_policy` | string | `"deny-all"` | Default policy for ungranted capabilities. |
-| `audit_enabled` | boolean | `true` | Enable security audit logging. |
-| `audit_target` | string | `"file"` | Audit log target. Values: `file`, `stdout`, `event-sink`. |
+| `default_capability_policy` | string | `"deny-all"` | Default policy for ungranted capabilities. Every component receives exactly its grants; `"allow-all"` is accepted but does not change that. |
 
 ### `[security.grants.<COMPONENT>]` — Per-Component Capability Grants
 
 ```toml
 [security.grants.my-transform]
 capabilities = [
-    "wasi:filesystem/read:/data/input",
-    "wasi:clocks/wall-clock",
+    "filesystem:read:/data/input",
+    "network:tcp-connect:192.0.2.10:443",
 ]
 ```
+
+The key is a flow-node name. Each capability is written `<domain>:<action>[:<scope>]`. A network scope names IP addresses and ports, not host names; see [Network Scopes](../concepts/capabilities.md#network-scopes). `torvyn check` refuses a grant `torvyn run` could not enforce.
 
 ### `[registry]` — Registry Configuration
 

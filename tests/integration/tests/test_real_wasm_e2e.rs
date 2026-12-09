@@ -28,7 +28,7 @@ use torvyn_engine::{
 };
 use torvyn_integration_tests::real_wasm::{
     await_flow_terminal, echo_sink_wasm, echo_source_wasm, file_uri, identity_processor_wasm,
-    spawn_real_coordinator, wait_for_sink_count, wait_for_zero_live_buffers,
+    net_probe_wasm, spawn_real_coordinator, wait_for_sink_count, wait_for_zero_live_buffers,
     EverySinkRecordingInvoker, RecordingInvoker, SINK_COMPONENT_ID,
 };
 use torvyn_pipeline::{
@@ -1097,8 +1097,10 @@ async fn test_real_source_fanned_out_to_two_sinks_delivers_every_element_to_both
     const N: u64 = 50;
     const SEQ_BYTES: u64 = 8;
 
-    let mut source_cfg = NodeConfig::default();
-    source_cfg.init_config = Some(format!("{{\"count\":{N}}}"));
+    let source_cfg = NodeConfig {
+        init_config: Some(format!("{{\"count\":{N}}}")),
+        ..NodeConfig::default()
+    };
     let topology = PipelineTopologyBuilder::new("e2e-fan-out-source")
         .add_node(
             "source",
@@ -1149,8 +1151,10 @@ async fn test_real_source_fanned_out_to_two_sinks_delivers_every_element_to_both
 async fn test_real_processor_fanned_out_to_two_sinks_delivers_every_element_to_both() {
     const N: u64 = 50;
 
-    let mut source_cfg = NodeConfig::default();
-    source_cfg.init_config = Some(format!("{{\"count\":{N}}}"));
+    let source_cfg = NodeConfig {
+        init_config: Some(format!("{{\"count\":{N}}}")),
+        ..NodeConfig::default()
+    };
     let topology = PipelineTopologyBuilder::new("e2e-fan-out-processor")
         .add_node(
             "source",
@@ -1211,10 +1215,14 @@ async fn test_real_fan_in_delivers_every_element_from_both_sources() {
     const FIRST: u64 = 30;
     const SECOND: u64 = 20;
 
-    let mut first_cfg = NodeConfig::default();
-    first_cfg.init_config = Some(format!("{{\"count\":{FIRST}}}"));
-    let mut second_cfg = NodeConfig::default();
-    second_cfg.init_config = Some(format!("{{\"count\":{SECOND}}}"));
+    let first_cfg = NodeConfig {
+        init_config: Some(format!("{{\"count\":{FIRST}}}")),
+        ..NodeConfig::default()
+    };
+    let second_cfg = NodeConfig {
+        init_config: Some(format!("{{\"count\":{SECOND}}}")),
+        ..NodeConfig::default()
+    };
     let topology = PipelineTopologyBuilder::new("e2e-fan-in")
         .add_node(
             "first",
@@ -1312,4 +1320,241 @@ async fn test_host_runs_a_fanned_out_flow_definition_to_completion() {
     let mut invocations: Vec<u64> = snapshot.components.iter().map(|c| c.invocations).collect();
     invocations.sort_unstable();
     assert_eq!(invocations, vec![N, N, N, N + 1]);
+}
+
+// ===========================================================================
+// Network capabilities
+// ===========================================================================
+//
+// A network grant used to reduce to "network on": its host and port scope was
+// parsed and then discarded, and the sandbox let the component reach any
+// address on any port. A grant to connect was also a grant to listen. These
+// drive a real component's `std::net` calls through the real engine, so what
+// they observe is what a grant actually permits.
+
+/// The net-probe fixture, compiled once per test.
+struct Probe {
+    engine: WasmtimeEngine,
+    compiled: torvyn_engine::CompiledComponent,
+    invoker: WasmtimeInvoker,
+}
+
+impl Probe {
+    fn new() -> Self {
+        let engine = WasmtimeEngine::new(WasmtimeEngineConfig::default())
+            .expect("WasmtimeEngine must initialise");
+        let bytes = std::fs::read(net_probe_wasm()).expect("read the net-probe fixture");
+        let compiled = engine.compile_component(&bytes).expect("compile net-probe");
+        Self {
+            engine,
+            compiled,
+            invoker: WasmtimeInvoker::new(),
+        }
+    }
+
+    /// Run `command` in a fresh net-probe instance sandboxed by `grants`.
+    ///
+    /// Returns the probe's error message when the operation failed.
+    async fn run(&self, grants: &[&str], command: &str) -> Result<(), String> {
+        let wasi = WasiConfiguration::from_grant_strings(grants)
+            .unwrap_or_else(|e| panic!("{grants:?} must be valid grants: {e}"));
+        let component_id = ComponentId::new(1);
+        let mut instance = self
+            .engine
+            .instantiate(
+                &self.compiled,
+                self.engine.default_imports(),
+                component_id,
+                &wasi,
+                &ComponentLimits::inherit(),
+            )
+            .await
+            .expect("instantiate the net-probe component");
+        self.invoker
+            .invoke_init(&mut instance, component_id, command)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Assert the sandbox refused `command` under `grants`.
+    async fn assert_refused(&self, grants: &[&str], command: &str) {
+        match self.run(grants, command).await {
+            Err(e) if e.contains("PermissionDenied") => {}
+            Err(e) => panic!(
+                "{command:?} under {grants:?} failed, but not because the sandbox refused it: {e}"
+            ),
+            Ok(()) => panic!("{command:?} under {grants:?} was allowed; it must be refused"),
+        }
+    }
+
+    /// Assert `command` succeeded under `grants`.
+    async fn assert_allowed(&self, grants: &[&str], command: &str) {
+        if let Err(e) = self.run(grants, command).await {
+            panic!("{command:?} under {grants:?} must be allowed, but failed: {e}");
+        }
+    }
+}
+
+/// A TCP listener on an ephemeral loopback port, accepting in the background
+/// so a connection attempt to it succeeds.
+async fn loopback_listener() -> (tokio::net::TcpListener, u16) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let port = listener.local_addr().expect("listener address").port();
+    (listener, port)
+}
+
+/// A loopback port nothing is listening on, found by binding one and
+/// releasing it.
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("find a free loopback port")
+        .port()
+}
+
+/// The defect itself. A connect grant scoped to one port reaches that port,
+/// and is refused at any other — while an unscoped grant reaches both, which
+/// proves the refusal comes from the scope and not from the address.
+#[tokio::test]
+async fn a_scoped_connect_grant_reaches_only_its_scope() {
+    let probe = Probe::new();
+    let (_granted, granted_port) = loopback_listener().await;
+    let (_other, other_port) = loopback_listener().await;
+    let scoped = format!("network:tcp-connect:127.0.0.1:{granted_port}");
+
+    probe
+        .assert_allowed(&[&scoped], &format!("connect 127.0.0.1:{granted_port}"))
+        .await;
+    probe
+        .assert_refused(&[&scoped], &format!("connect 127.0.0.1:{other_port}"))
+        .await;
+    probe
+        .assert_allowed(
+            &["network:tcp-connect"],
+            &format!("connect 127.0.0.1:{other_port}"),
+        )
+        .await;
+}
+
+/// A grant to connect is not a grant to accept connections, or to use UDP.
+#[tokio::test]
+async fn a_connect_grant_cannot_listen_or_use_udp() {
+    let probe = Probe::new();
+    let (_listener, port) = loopback_listener().await;
+    let connect = format!("network:tcp-connect:127.0.0.1:{port}");
+
+    probe
+        .assert_refused(&[&connect], "listen 127.0.0.1:0")
+        .await;
+    probe
+        .assert_refused(&[&connect], &format!("udp-send 127.0.0.1:{port}"))
+        .await;
+
+    // Without a scope too: a grant to connect anywhere is still not a grant
+    // to listen anywhere, or to use UDP.
+    probe
+        .assert_refused(&["network:tcp-connect"], "listen 127.0.0.1:0")
+        .await;
+    probe
+        .assert_refused(
+            &["network:tcp-connect"],
+            &format!("udp-send 127.0.0.1:{port}"),
+        )
+        .await;
+}
+
+/// A listen grant binds only the interface and port it names, and does not
+/// let the component connect out.
+#[tokio::test]
+async fn a_scoped_listen_grant_binds_only_its_scope_and_cannot_connect() {
+    let probe = Probe::new();
+    let port = free_loopback_port();
+    let listen = format!("network:tcp-listen:127.0.0.1:{port}");
+    let (_listener, open_port) = loopback_listener().await;
+
+    probe
+        .assert_allowed(&[&listen], &format!("listen 127.0.0.1:{port}"))
+        .await;
+    // An OS-chosen port, and every interface, are both broader than the grant.
+    probe.assert_refused(&[&listen], "listen 127.0.0.1:0").await;
+    probe
+        .assert_refused(&[&listen], &format!("listen 0.0.0.0:{port}"))
+        .await;
+    probe
+        .assert_refused(&[&listen], &format!("connect 127.0.0.1:{open_port}"))
+        .await;
+}
+
+/// A UDP grant sends only to the peers in its scope, from the ephemeral local
+/// port every UDP client needs, and gives no TCP access.
+#[tokio::test]
+async fn a_scoped_udp_grant_sends_only_to_its_scope() {
+    let probe = Probe::new();
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a UDP peer");
+    let peer_port = peer.local_addr().expect("peer address").port();
+    let other_port = free_loopback_port();
+    let udp = format!("network:udp:127.0.0.1:{peer_port}");
+
+    probe
+        .assert_allowed(&[&udp], &format!("udp-send 127.0.0.1:{peer_port}"))
+        .await;
+    probe
+        .assert_refused(&[&udp], &format!("udp-send 127.0.0.1:{other_port}"))
+        .await;
+    probe
+        .assert_refused(&[&udp], &format!("udp-bind 0.0.0.0:{other_port}"))
+        .await;
+    probe
+        .assert_refused(&[&udp], &format!("connect 127.0.0.1:{peer_port}"))
+        .await;
+}
+
+/// A component with no network grant has no network.
+#[tokio::test]
+async fn a_component_without_a_network_grant_has_no_network() {
+    let probe = Probe::new();
+    let (_listener, port) = loopback_listener().await;
+
+    probe
+        .assert_refused(&["stdio:stdout"], &format!("connect 127.0.0.1:{port}"))
+        .await;
+    probe.assert_refused(&[], "listen 127.0.0.1:0").await;
+    probe
+        .assert_refused(&[], &format!("udp-send 127.0.0.1:{port}"))
+        .await;
+    assert!(
+        probe.run(&[], "lookup localhost").await.is_err(),
+        "a component with no network grant must not resolve names"
+    );
+}
+
+/// Names resolve only for a component that may connect to any host: for any
+/// other, a lookup would be a query the scope does not allow, and the address
+/// it returned could not be connected to anyway.
+#[tokio::test]
+async fn only_a_grant_to_any_host_resolves_names() {
+    let probe = Probe::new();
+    let (_listener, port) = loopback_listener().await;
+
+    probe
+        .assert_allowed(&["network:tcp-connect"], "lookup localhost")
+        .await;
+    let any_host = format!("network:tcp-connect:*:{port}");
+    probe
+        .assert_allowed(&[&any_host], &format!("connect localhost:{port}"))
+        .await;
+    assert!(
+        probe
+            .run(
+                &[&format!("network:tcp-connect:127.0.0.1:{port}")],
+                "lookup localhost"
+            )
+            .await
+            .is_err(),
+        "a grant scoped to addresses must not resolve names"
+    );
 }

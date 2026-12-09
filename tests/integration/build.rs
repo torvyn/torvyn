@@ -4,8 +4,8 @@
 //! Two toolchains are exercised:
 //!
 //! 1. **`cargo-component`** — builds the Rust source/processor/sink
-//!    fixtures (`echo-source`, `identity-processor`, `echo-sink`)
-//!    under `tests/test-components/`.
+//!    fixtures (`echo-source`, `identity-processor`, `echo-sink`), and the
+//!    `net-probe` the capability tests use, under `tests/test-components/`.
 //! 2. **TinyGo + `wit-bindgen-go`** — builds the Go source fixture
 //!    (`go-echo-source`) for the polyglot proof.
 //!
@@ -44,6 +44,7 @@ const RUST_COMPONENTS: &[(&str, &str)] = &[
     ("echo-source", "test_echo_source"),
     ("identity-processor", "test_identity_processor"),
     ("echo-sink", "test_echo_sink"),
+    ("net-probe", "test_net_probe"),
 ];
 
 /// Directory name of the Go component (under

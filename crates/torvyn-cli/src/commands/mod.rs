@@ -20,6 +20,59 @@ use crate::output::{CommandResult, OutputContext};
 use serde::Serialize;
 use std::path::Path;
 
+/// A capability grant in the manifest that `torvyn run` would refuse.
+pub(crate) struct InvalidGrant {
+    /// The flow node the grant is for: the key under `[security.grants]`.
+    pub node: String,
+    /// Why the grant cannot become part of the node's sandbox.
+    pub error: torvyn_security::GrantError,
+}
+
+impl InvalidGrant {
+    /// The error code, as `torvyn run` would report it.
+    pub fn code(&self) -> &'static str {
+        self.error.code()
+    }
+
+    /// What is wrong, ending with where in the manifest it is.
+    pub fn message(&self) -> String {
+        let text = self.error.to_string();
+        let detail = text
+            .strip_prefix(&format!("[{}] ", self.code()))
+            .unwrap_or(&text);
+        format!("{detail} (security.grants.{})", self.node)
+    }
+}
+
+/// Every capability grant in `security` that `torvyn run` would refuse.
+///
+/// Grants become a sandbox through `WasiConfiguration::from_grant_strings`
+/// when `run` builds a pipeline, so a grant it refuses is one the commands
+/// that validate a manifest must refuse too. They did not look at grants at
+/// all: `torvyn check` printed "Capability declarations consistent" for a
+/// grant of a capability that does not exist. Each grant is checked on its
+/// own, so every bad one is reported rather than only the first.
+///
+/// COLD PATH — once per `check` or `link`.
+pub(crate) fn invalid_grants(security: &torvyn_config::SecurityConfig) -> Vec<InvalidGrant> {
+    security
+        .grants
+        .iter()
+        .flat_map(|(node, grant)| {
+            grant.capabilities.iter().filter_map(move |capability| {
+                torvyn_security::WasiConfiguration::from_grant_strings(std::slice::from_ref(
+                    capability,
+                ))
+                .err()
+                .map(|error| InvalidGrant {
+                    node: node.clone(),
+                    error,
+                })
+            })
+        })
+        .collect()
+}
+
 /// The error a command returns for a flag it parses but does not implement.
 ///
 /// Accepting a flag and ignoring it leaves the user believing they got

@@ -4,9 +4,31 @@
 
 In Torvyn, a capability is a specific permission to perform an action or access a resource. Capabilities govern what a component is allowed to do beyond pure computation on the data provided through its stream interface.
 
-A Torvyn component that has been granted no capabilities can receive stream elements, read payload data, perform computation, produce output elements, and return results. It cannot read files, open network connections, access the system clock, generate random numbers, or interact with any system service. Every additional permission requires an explicit capability grant.
+A Torvyn component that has been granted no capabilities can receive stream elements, read payload data, perform computation, produce output elements, and return results. It cannot read files, read the environment, write to standard output, open network connections, or interact with any other system service. Every additional permission requires an explicit capability grant. (Clocks and random numbers are the current exception: see [What the Sandbox Enforces Today](#what-the-sandbox-enforces-today).)
 
 This model is often called "deny-all by default" or "principle of least privilege." It is the security foundation of Torvyn.
+
+## What the Sandbox Enforces Today
+
+Grants are written per flow node under `[security.grants.<node>]` and become that node's sandbox when `torvyn run` builds the pipeline. `torvyn check` and `torvyn link` validate them the same way, so a grant they accept is a grant `run` enforces as written, and a grant they refuse would fail the run.
+
+| Grant | What the component can do |
+|-------|---------------------------|
+| *(none)* | Compute on the stream elements it is given. No files, environment, standard output or error, or network. |
+| `filesystem:read:<dir>` | Read the directory `<dir>` and everything beneath it. |
+| `filesystem:write:<dir>` | Write the directory `<dir>` and everything beneath it. |
+| `environment:read` | Read the host's environment variables — all of them. |
+| `stdio:stdout`, `stdio:stderr` | Write to the host's standard output or error. |
+| `network:tcp-connect[:<scope>]` | Open outbound TCP connections to the addresses in scope. See [Network Scopes](#network-scopes). |
+| `network:tcp-listen[:<scope>]` | Bind, and so listen on, the local addresses in scope. |
+| `network:udp[:<scope>]` | Send datagrams to the addresses in scope. |
+
+Not yet enforced or provided:
+
+- **Clocks and random numbers** (`clock:wall`, `clock:monotonic`, `random:crypto`, `random:insecure`) are available to every component whether granted or not. The grants are accepted, so a manifest can already state its intent, but they cannot yet be denied.
+- **`network:http-outgoing`** is accepted, but `wasi:http` is not provided to components yet, so it grants nothing.
+- **Audit records** of individual capability exercises and denials are not produced at runtime yet; the audit types described below exist but are not wired into execution.
+- **`default_capability_policy`** has one behaviour: every component receives exactly its grants. `"allow-all"` is accepted by the configuration schema but does not change what a component may do.
 
 ## The Deny-All-by-Default Model
 
@@ -23,6 +45,8 @@ The security design is governed by five principles:
 **Audit everything.** Every capability exercise, every denial, every grant resolution is recorded as a structured audit event. The audit log is the security team's interface to Torvyn.
 
 ## Declaring Capabilities in Component Manifests
+
+> **Design, not yet implemented.** Component-side capability declarations and the link-time comparison with a component's WIT imports described in this section are planned. Torvyn does not read a `[capabilities]` table today; what a component may do is decided by the grants in `[security.grants]` alone.
 
 Components declare their capability requirements in `Torvyn.toml`:
 
@@ -59,7 +83,38 @@ Capabilities are organized into domains:
 
 **Torvyn-specific capabilities** govern resource and stream access: buffer pool allocation, named pool access, backpressure signal emission, flow metadata inspection, runtime diagnostics query, and custom metrics emission.
 
-Many capabilities require scoping. A filesystem read permission is meaningless without knowing which paths are accessible. A network connect permission can be scoped to specific host patterns and port ranges. Scoping rules are directional: a grant with a broader scope satisfies a request with a narrower scope, but never the reverse.
+Many capabilities require scoping. A filesystem read permission is meaningless without knowing which paths are accessible. A network connect permission can be scoped to specific addresses and port ranges. Scoping rules are directional: a grant with a broader scope satisfies a request with a narrower scope, but never the reverse.
+
+## Network Scopes
+
+A network grant names what it allows after the action:
+
+```text
+network:<action>[:<hosts>[:<ports>]]
+
+hosts := "*" | host { "," host }
+host  := IPv4 address | "[" IPv6 address "]"
+ports := "*" | range { "," range }
+range := port | port "-" port          ports 1 to 65535
+```
+
+| Grant | Allows |
+|-------|--------|
+| `network:tcp-connect` | Outbound TCP to any address and port. |
+| `network:tcp-connect:*:443` | Outbound TCP to any address, on port 443 only. |
+| `network:tcp-connect:192.0.2.10:443` | Outbound TCP to `192.0.2.10:443` and nothing else. |
+| `network:tcp-connect:192.0.2.10,192.0.2.11:8000-8099` | Either address, on ports 8000 to 8099. |
+| `network:tcp-connect:[2001:db8::10]:443` | An IPv6 address. Brackets are required. |
+| `network:tcp-listen:127.0.0.1:8080` | Listening on `127.0.0.1:8080` only — not on every interface, and not on a port the OS chooses. |
+| `network:udp:192.0.2.53:53` | Datagrams to `192.0.2.53:53`, sent from an ephemeral local port. |
+
+Each action allows only itself. A grant to connect does not let the component listen, and neither lets it use UDP. Several grants of one action allow the union of their scopes.
+
+**Scopes name addresses, not host names.** The sandbox checks the address a component binds or connects to; it never sees the name the component looked up. A scope such as `api.example.com` or `*.example.com` could only be enforced by guessing which addresses the name meant at the moment of each connection, so such a grant is refused (`E0532`) rather than enforced loosely. Name the addresses, or grant the action without a host scope.
+
+**Name lookups follow the scope.** A component may resolve host names only if one of its grants lets it connect to, or send to, any host. A component scoped to particular addresses cannot resolve names: a lookup is itself a query to a host outside its scope, for an address it could not connect to anyway.
+
+**Malformed scopes are refused.** A scope that does not follow the grammar — a port above 65535, a reversed range, an IPv6 address without brackets — is an error (`E0513`), never a wider grant than the one written.
 
 ## Capability Resolution Flow
 
@@ -100,20 +155,24 @@ default_capability_policy = "deny-all"
 
 [security.grants.my-transform]
 capabilities = [
-    "wasi:filesystem/read:/data/input",
-    "wasi:clocks/wall-clock",
-    "wasi:random/random",
+    "filesystem:read:/data/input",
+    "network:tcp-connect:192.0.2.10:443",
 ]
 
 [security.grants.my-sink]
 capabilities = [
-    "wasi:filesystem/write:/data/output",
+    "filesystem:write:/data/output",
+    "stdio:stdout",
 ]
 ```
+
+Grant keys are flow-node names. Each capability is written `<domain>:<action>[:<scope>]`; `torvyn check` lists the known capabilities when it meets one it does not recognise.
 
 At link time, `torvyn link` computes the intersection of the component's required capabilities and the operator's grants. If any required capability is not granted, linking fails with a clear error message identifying the unmet capability. Optional capabilities that are not granted are silently skipped — the component should handle their absence gracefully.
 
 ## Auditing Capabilities in Deployed Pipelines
+
+> **Design, not yet implemented.** The audit records described here are defined, but the runtime does not produce them yet.
 
 Every security-relevant event produces a structured audit record:
 
@@ -127,9 +186,9 @@ The `torvyn inspect` command can display the capability profile of any component
 
 **Treat capability grants as security policy.** Reviewing a pipeline's `[security.grants]` section should be part of the deployment review process, just as reviewing IAM policies is part of cloud deployment review.
 
-**Use scoped grants.** Grant `wasi:filesystem/read:/data/input` rather than `wasi:filesystem/read` (which grants access to the entire filesystem). Narrower scopes reduce blast radius.
+**Use scoped grants.** Grant `filesystem:read:/data/input` rather than `filesystem:read:/`, and `network:tcp-connect:192.0.2.10:443` rather than `network:tcp-connect`. Narrower scopes reduce blast radius.
 
-**Audit capability exercises in production.** The `capability.exercises` and `capability.denials` metrics provide ongoing visibility into what components are actually doing with their granted permissions.
+**Audit capability exercises in production.** Once runtime auditing lands, the `capability.exercises` and `capability.denials` metrics will provide ongoing visibility into what components are actually doing with their granted permissions. Until then, review grants before deployment.
 
 **Verify third-party components before granting capabilities.** Use `torvyn inspect` to examine what capabilities a component requests before adding it to your pipeline. A stateless transform that requests network egress deserves scrutiny.
 

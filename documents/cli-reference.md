@@ -1330,12 +1330,12 @@ metrics_endpoint = "0.0.0.0:9090"   # Default. Metrics endpoint.
 # [security] — Security configuration
 # ──────────────────────────────────────────────────────────────
 [security]
-default_capability_policy = "deny-all"  # Default: "deny-all". Values: deny-all, allow-all.
+default_capability_policy = "deny-all"  # Default: "deny-all". Components receive exactly their grants.
 
-[security.grants.source-component]
+[security.grants.source-component]     # Keyed by flow-node name.
 capabilities = [
-    "filesystem:read:/data/*",
-    "network:egress:*"
+    "filesystem:read:/data/input",       # A directory and everything beneath it.
+    "network:tcp-connect:192.0.2.10:443" # Addresses and ports, not host names.
 ]
 
 # ──────────────────────────────────────────────────────────────

@@ -23,10 +23,11 @@
 use std::sync::Arc;
 
 use wasmtime::component::{Resource, ResourceTable};
+use wasmtime_wasi::sockets::SocketAddrUse;
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use torvyn_resources::{DefaultResourceManager, OwnerId};
-use torvyn_security::WasiConfiguration;
+use torvyn_security::{SocketUse, WasiConfiguration};
 use torvyn_types::{BufferHandle, ComponentId, FlowId, ResourceId, TraceContext};
 
 /// Sentinel value that the `mutable-buffer.freeze` impl writes into the
@@ -178,18 +179,46 @@ pub(crate) fn build_wasi_ctx(wasi: &WasiConfiguration) -> Result<WasiCtx, String
             })?;
     }
 
-    // Network: `wasmtime-wasi` denies all socket addresses unless a check is
-    // installed, so granting any network capability opens the address space
-    // (`inherit_network`) and enables the requested socket families. Per-host
-    // address restriction from the grant is a future refinement.
-    let tcp = wasi.allow_tcp_connect || wasi.allow_tcp_listen;
-    if tcp || wasi.allow_udp {
-        builder.inherit_network();
-        builder.allow_tcp(tcp);
-        builder.allow_udp(wasi.allow_udp);
+    // Network. `wasmtime-wasi` enables TCP and UDP by default and asks one
+    // check about every address a guest binds, connects to, or sends to; the
+    // default check refuses them all. The check installed here is the
+    // component's own policy, asked about each address and operation, so a
+    // grant scoped to one host and port reaches that host and port and no
+    // other. It used to be `inherit_network`, which allowed every address to
+    // any network grant whatever its scope said — and since TCP was toggled
+    // as a whole, a grant to connect was also a grant to listen.
+    //
+    // The families and name lookups are switched off unless granted, so a
+    // component without a socket grant cannot so much as create a socket.
+    let network = &wasi.network;
+    builder.allow_tcp(network.allows_tcp());
+    builder.allow_udp(network.allows_udp());
+    builder.allow_ip_name_lookup(network.allows_name_lookup());
+    if !network.is_deny_all() {
+        let policy = network.clone();
+        builder.socket_addr_check(move |address, operation| {
+            let permitted = policy.permits(address, socket_use(operation));
+            Box::pin(async move { permitted })
+        });
     }
 
     Ok(builder.build())
+}
+
+/// The security policy's name for a socket operation `wasmtime-wasi` checks.
+///
+/// Exhaustive on purpose: an operation a future `wasmtime-wasi` adds must be
+/// classified here before it can be checked, rather than fall through to an
+/// answer chosen for some other operation.
+#[inline]
+fn socket_use(operation: SocketAddrUse) -> SocketUse {
+    match operation {
+        SocketAddrUse::TcpBind => SocketUse::TcpBind,
+        SocketAddrUse::TcpConnect => SocketUse::TcpConnect,
+        SocketAddrUse::UdpBind => SocketUse::UdpBind,
+        SocketAddrUse::UdpConnect => SocketUse::UdpConnect,
+        SocketAddrUse::UdpOutgoingDatagram => SocketUse::UdpSend,
+    }
 }
 
 /// A fully-sandboxed (deny-all) WASI context, for tests that construct a
@@ -692,14 +721,39 @@ mod tests {
     fn build_wasi_ctx_applies_non_filesystem_grants() {
         // Environment, stdio, and socket grants are applied with no I/O and
         // therefore never fail to build.
-        let mut wasi = WasiConfiguration::deny_all();
+        let mut wasi = WasiConfiguration::from_grant_strings(&[
+            "network:tcp-connect:192.0.2.10:443",
+            "network:tcp-listen",
+            "network:udp:*:53",
+        ])
+        .expect("valid grants");
         wasi.allow_environment = true;
         wasi.allow_stdout = true;
         wasi.allow_stderr = true;
-        wasi.allow_tcp_connect = true;
-        wasi.allow_tcp_listen = true;
-        wasi.allow_udp = true;
         assert!(build_wasi_ctx(&wasi).is_ok());
+    }
+
+    #[test]
+    fn every_checked_socket_operation_maps_to_its_own_policy_operation() {
+        // A mapping that sent two operations to one policy answer would let a
+        // grant for one through as the other — a connect grant as a listen.
+        let mapped = [
+            socket_use(SocketAddrUse::TcpBind),
+            socket_use(SocketAddrUse::TcpConnect),
+            socket_use(SocketAddrUse::UdpBind),
+            socket_use(SocketAddrUse::UdpConnect),
+            socket_use(SocketAddrUse::UdpOutgoingDatagram),
+        ];
+        assert_eq!(
+            mapped,
+            [
+                SocketUse::TcpBind,
+                SocketUse::TcpConnect,
+                SocketUse::UdpBind,
+                SocketUse::UdpConnect,
+                SocketUse::UdpSend,
+            ]
+        );
     }
 
     #[test]

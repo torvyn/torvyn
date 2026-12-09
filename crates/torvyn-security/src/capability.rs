@@ -237,6 +237,10 @@ impl fmt::Display for PortRange {
 /// Empty `ports` means "all ports".
 ///
 /// Host patterns support exact match and prefix wildcard (e.g., `"*.example.com"`).
+/// A socket grant — `network:tcp-connect`, `network:tcp-listen`, or
+/// `network:udp` — can only be enforced on IP addresses, so the sandbox
+/// refuses one whose scope names a host; see
+/// [`NetworkPolicy`](crate::network::NetworkPolicy).
 ///
 /// # Invariants
 /// - Host patterns are lowercase.
@@ -830,6 +834,32 @@ impl fmt::Display for Capability {
     }
 }
 
+/// Every capability identifier, in its `<domain>:<action>` form.
+///
+/// What an unknown capability's error lists, and what a near miss is matched
+/// against. A test holds it in step with the parser.
+pub const KNOWN_CAPABILITIES: &[&str] = &[
+    "filesystem:read",
+    "filesystem:write",
+    "network:tcp-connect",
+    "network:tcp-listen",
+    "network:udp",
+    "network:http-outgoing",
+    "clock:wall",
+    "clock:monotonic",
+    "random:crypto",
+    "random:insecure",
+    "environment:read",
+    "stdio:stdout",
+    "stdio:stderr",
+    "torvyn:resource-allocate",
+    "torvyn:pool-access",
+    "torvyn:emit-backpressure",
+    "torvyn:inspect-flow-meta",
+    "torvyn:runtime-inspect",
+    "torvyn:custom-metrics",
+];
+
 impl FromStr for Capability {
     type Err = CapabilityParseError;
 
@@ -872,19 +902,19 @@ impl FromStr for Capability {
                 })
             }
             ("network", "tcp-connect") => {
-                let scope = parse_net_scope_str(scope_str);
+                let scope = parse_net_scope(s, scope_str)?;
                 Ok(Capability::TcpConnect { scope })
             }
             ("network", "tcp-listen") => {
-                let scope = parse_net_scope_str(scope_str);
+                let scope = parse_net_scope(s, scope_str)?;
                 Ok(Capability::TcpListen { scope })
             }
             ("network", "udp") => {
-                let scope = parse_net_scope_str(scope_str);
+                let scope = parse_net_scope(s, scope_str)?;
                 Ok(Capability::UdpAccess { scope })
             }
             ("network", "http-outgoing") => {
-                let scope = parse_net_scope_str(scope_str);
+                let scope = parse_net_scope(s, scope_str)?;
                 Ok(Capability::HttpOutgoing { scope })
             }
             ("clock", "wall") => Ok(Capability::WallClock),
@@ -918,67 +948,167 @@ impl FromStr for Capability {
     }
 }
 
-/// Parse a network scope from the optional scope portion of a capability string.
+/// Parse the scope of a network capability.
 ///
-/// Format: `"host1,host2:port1-port2,port3"` or `"*"` for unrestricted.
+/// ```text
+/// scope := hosts [ ":" ports ]
+/// hosts := "*" | host { "," host }
+/// host  := IPv4 address | "[" IPv6 address "]" | host name | "*." host name
+/// ports := "*" | range { "," range }
+/// range := port | port "-" port           1 <= port <= 65535, start <= end
+/// ```
+///
+/// No scope at all, `*`, and `*:*` all mean unrestricted.
+///
+/// Parsing is strict because a grant that is misread is read wider than it
+/// was written: a port this could not parse used to be dropped, and a scope
+/// left with no ports allows every port. Anything that is not exactly the
+/// grammar above is an error instead. IPv6 addresses must be bracketed, since
+/// an unbracketed one cannot be told apart from a port separator.
 ///
 /// # COLD PATH — called during config parsing.
-fn parse_net_scope_str(scope_str: Option<&str>) -> NetScope {
-    let scope_str = match scope_str {
-        None | Some("*") | Some("*:*") => return NetScope::unrestricted(),
-        Some("") => return NetScope::unrestricted(),
-        Some(s) => s,
+fn parse_net_scope(input: &str, scope_str: Option<&str>) -> Result<NetScope, CapabilityParseError> {
+    let invalid = |reason: String| CapabilityParseError::InvalidScope {
+        input: input.to_owned(),
+        reason,
     };
 
-    // Try to split on the last ':' that separates hosts from ports.
-    let (host_part, port_part) = if let Some(last_colon) = scope_str.rfind(':') {
-        let after = &scope_str[last_colon + 1..];
-        // If everything after the last colon is digits/dashes/commas, it's a port spec
-        if !after.is_empty()
-            && after
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '-' || c == ',')
-        {
-            (&scope_str[..last_colon], Some(after))
-        } else {
-            (scope_str, None)
+    let scope = match scope_str {
+        None => return Ok(NetScope::unrestricted()),
+        Some(scope) => scope.trim(),
+    };
+    if scope.is_empty() {
+        return Err(invalid(
+            "the scope is empty; omit it, or write '*', to allow every host and port".to_owned(),
+        ));
+    }
+
+    // The host list ends at the one colon outside brackets, if any. More than
+    // one means an unbracketed IPv6 address, or a scope with a stray colon.
+    let mut depth = 0i32;
+    let mut separators = Vec::new();
+    for (at, ch) in scope.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ':' if depth == 0 => separators.push(at),
+            _ => {}
         }
-    } else {
-        (scope_str, None)
+        if !(0..=1).contains(&depth) {
+            return Err(invalid(format!("unbalanced brackets in '{scope}'")));
+        }
+    }
+    if depth != 0 {
+        return Err(invalid(format!("unbalanced brackets in '{scope}'")));
+    }
+    let (host_part, port_part) = match separators.as_slice() {
+        [] => (scope, None),
+        [at] => (&scope[..*at], Some(&scope[at + 1..])),
+        _ => {
+            return Err(invalid(format!(
+                "'{scope}' has more than one ':' outside brackets; write an IPv6 address \
+                 in brackets, as in '[::1]:443'"
+            )))
+        }
     };
 
-    let hosts: Vec<String> = if host_part == "*" || host_part.is_empty() {
-        Vec::new()
-    } else {
-        host_part
-            .split(',')
-            .map(|h| h.trim().to_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect()
-    };
+    Ok(NetScope {
+        hosts: parse_scope_hosts(host_part).map_err(invalid)?,
+        ports: parse_scope_ports(port_part).map_err(invalid)?,
+    })
+}
 
-    let ports: Vec<PortRange> = match port_part {
-        None => Vec::new(),
-        Some(p) => p
-            .split(',')
-            .filter_map(|seg| {
-                let seg = seg.trim();
-                if seg.is_empty() {
-                    return None;
-                }
-                if let Some((s, e)) = seg.split_once('-') {
-                    let start = s.parse::<u16>().ok()?;
-                    let end = e.parse::<u16>().ok()?;
-                    PortRange::new(start, end).ok()
-                } else {
-                    let port = seg.parse::<u16>().ok()?;
-                    Some(PortRange::single(port))
-                }
-            })
-            .collect(),
-    };
+/// Parse the host list of a network scope into normalized patterns: IPv4 and
+/// bracketed IPv6 addresses in canonical form, host names in lowercase.
+///
+/// Returns an empty list for `*`, which allows every host.
+fn parse_scope_hosts(hosts: &str) -> Result<Vec<String>, String> {
+    let hosts = hosts.trim();
+    if hosts == "*" {
+        return Ok(Vec::new());
+    }
+    hosts
+        .split(',')
+        .map(|host| {
+            let host = host.trim();
+            if host.is_empty() {
+                return Err(format!("empty host in '{hosts}'"));
+            }
+            if host == "*" {
+                return Err(format!(
+                    "'*' allows every host, so it cannot be listed with others in '{hosts}'"
+                ));
+            }
+            if let Some(inner) = host.strip_prefix('[') {
+                let address = inner
+                    .strip_suffix(']')
+                    .and_then(|inner| inner.parse::<std::net::Ipv6Addr>().ok())
+                    .ok_or_else(|| format!("'{host}' is not a bracketed IPv6 address"))?;
+                return Ok(format!("[{address}]"));
+            }
+            if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+                return Ok(address.to_string());
+            }
+            let name = host.strip_prefix("*.").unwrap_or(host);
+            if !is_host_name(name) {
+                return Err(format!(
+                    "'{host}' is not an IPv4 address, a bracketed IPv6 address, or a host name"
+                ));
+            }
+            Ok(host.to_lowercase())
+        })
+        .collect()
+}
 
-    NetScope::new(hosts, ports)
+/// Whether `name` is a DNS host name: dot-separated labels of letters,
+/// digits, hyphens, and underscores, none empty or longer than 63 bytes, none
+/// starting or ending with a hyphen. A name made only of numeric labels is
+/// refused, because it can only be a mistyped IPv4 address.
+fn is_host_name(name: &str) -> bool {
+    let labels_valid = !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    labels_valid
+        && !name
+            .split('.')
+            .all(|label| label.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parse the port list of a network scope. Returns an empty list — every
+/// port — when there is no list or it is `*`.
+fn parse_scope_ports(ports: Option<&str>) -> Result<Vec<PortRange>, String> {
+    let ports = match ports.map(str::trim) {
+        None | Some("*") => return Ok(Vec::new()),
+        Some(ports) => ports,
+    };
+    let port = |text: &str| -> Result<u16, String> {
+        match text.trim().parse::<u16>() {
+            Ok(0) => Err("port 0 cannot be granted; a scope names ports 1 to 65535".to_owned()),
+            Ok(port) => Ok(port),
+            Err(_) => Err(format!("'{}' is not a port from 1 to 65535", text.trim())),
+        }
+    };
+    ports
+        .split(',')
+        .map(|range| {
+            let range = range.trim();
+            if range.is_empty() {
+                return Err(format!("empty port in '{ports}'"));
+            }
+            match range.split_once('-') {
+                Some((start, end)) => PortRange::new(port(start)?, port(end)?),
+                None => Ok(PortRange::single(port(range)?)),
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,6 +1137,13 @@ pub enum CapabilityParseError {
         /// The input string.
         input: String,
     },
+    /// The capability's scope does not follow the scope syntax.
+    InvalidScope {
+        /// The input string.
+        input: String,
+        /// What is wrong with the scope.
+        reason: String,
+    },
 }
 
 impl fmt::Display for CapabilityParseError {
@@ -1027,10 +1164,21 @@ impl fmt::Display for CapabilityParseError {
                 )
             }
             CapabilityParseError::UnknownCapability { input } => {
+                write!(f, "[E0512] Unknown capability '{input}'.")?;
+                let identifier = input.splitn(3, ':').take(2).collect::<Vec<_>>().join(":");
+                if let Some(near) =
+                    torvyn_config::nearest_known_key(&identifier, KNOWN_CAPABILITIES)
+                {
+                    write!(f, " Did you mean '{near}'?")?;
+                }
+                write!(f, " Known capabilities: {}.", KNOWN_CAPABILITIES.join(", "))
+            }
+            CapabilityParseError::InvalidScope { input, reason } => {
                 write!(
                     f,
-                    "[E0512] Unknown capability '{input}'. \
-                     Run `torvyn inspect --capabilities` to see available capabilities."
+                    "[E0513] Invalid scope in capability '{input}': {reason}. \
+                     A network scope is '<hosts>[:<ports>]', as in \
+                     'network:tcp-connect:192.0.2.10:443'."
                 )
             }
         }
@@ -1046,6 +1194,157 @@ impl std::error::Error for CapabilityParseError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- Capability identifiers ---
+
+    #[test]
+    fn every_known_capability_is_one_the_parser_accepts() {
+        for identifier in KNOWN_CAPABILITIES {
+            match identifier.parse::<Capability>() {
+                Ok(capability) => assert!(
+                    capability.to_string().starts_with(identifier),
+                    "{identifier} parsed as '{capability}'"
+                ),
+                // Path- and pool-scoped capabilities exist, but need a scope.
+                Err(CapabilityParseError::MissingScope { .. }) => {}
+                Err(e) => panic!("{identifier} is listed as known, but: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_capability_names_the_nearest_known_one_and_lists_the_rest() {
+        let error = "network:tcp-conect:192.0.2.10:443"
+            .parse::<Capability>()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Did you mean 'network:tcp-connect'?"),
+            "{error}"
+        );
+        assert!(error.contains("stdio:stdout"), "{error}");
+        assert!(!error.contains("--capabilities"), "{error}");
+
+        let error = "wasi:filesystem/read:/data"
+            .parse::<Capability>()
+            .unwrap_err();
+        assert!(error.to_string().contains("Known capabilities:"), "{error}");
+    }
+
+    // --- Network scope syntax ---
+
+    fn net_scope(grant: &str) -> NetScope {
+        match grant.parse::<Capability>() {
+            Ok(Capability::TcpConnect { scope })
+            | Ok(Capability::TcpListen { scope })
+            | Ok(Capability::UdpAccess { scope })
+            | Ok(Capability::HttpOutgoing { scope }) => scope,
+            Ok(other) => panic!("{grant} parsed as {other:?}"),
+            Err(e) => panic!("{grant} must parse: {e}"),
+        }
+    }
+
+    fn scope_error(grant: &str) -> String {
+        match grant.parse::<Capability>() {
+            Err(e @ CapabilityParseError::InvalidScope { .. }) => e.to_string(),
+            Err(other) => panic!("{grant} failed, but not on its scope: {other}"),
+            Ok(parsed) => panic!("{grant} must be refused, but parsed as {parsed:?}"),
+        }
+    }
+
+    #[test]
+    fn an_absent_or_starred_scope_is_unrestricted() {
+        for grant in [
+            "network:tcp-connect",
+            "network:tcp-connect:*",
+            "network:tcp-connect:*:*",
+        ] {
+            assert!(net_scope(grant).is_unrestricted(), "{grant}");
+        }
+    }
+
+    #[test]
+    fn a_scope_names_addresses_names_and_port_ranges() {
+        let scope = net_scope(
+            "network:tcp-connect:192.0.2.10,[2001:DB8::10],Api.Example.COM:443,8000-8099",
+        );
+        assert_eq!(
+            scope.hosts(),
+            ["192.0.2.10", "[2001:db8::10]", "api.example.com"]
+        );
+        assert_eq!(
+            scope.ports(),
+            [PortRange::single(443), PortRange::new(8000, 8099).unwrap()]
+        );
+
+        let hosts_only = net_scope("network:tcp-connect:192.0.2.10");
+        assert_eq!(hosts_only.hosts(), ["192.0.2.10"]);
+        assert!(hosts_only.ports().is_empty());
+
+        let ports_only = net_scope("network:tcp-connect:*:443");
+        assert!(ports_only.hosts().is_empty());
+        assert_eq!(ports_only.ports(), [PortRange::single(443)]);
+
+        let wildcard = net_scope("network:http-outgoing:*.example.com:443");
+        assert_eq!(wildcard.hosts(), ["*.example.com"]);
+    }
+
+    #[test]
+    fn a_network_capability_round_trips_through_its_display_form() {
+        // A host-only scope displays as `<hosts>:*`, which used to parse back
+        // as a single host named `192.0.2.10:*`.
+        for grant in [
+            "network:tcp-connect:192.0.2.10,[2001:db8::10]:443,8000-8099",
+            "network:tcp-listen:127.0.0.1",
+            "network:udp:*:53",
+            "network:tcp-connect",
+        ] {
+            let parsed: Capability = grant.parse().unwrap();
+            let reparsed: Capability = parsed.to_string().parse().unwrap_or_else(|e| {
+                panic!("{grant} displayed as '{parsed}', which does not parse: {e}")
+            });
+            assert_eq!(parsed, reparsed, "{grant}");
+        }
+    }
+
+    #[test]
+    fn a_port_that_cannot_be_read_is_refused_rather_than_dropped() {
+        // Each of these used to lose its port list, and a scope with no
+        // ports allows every port.
+        for grant in [
+            "network:tcp-connect:192.0.2.10:99999",
+            "network:tcp-connect:192.0.2.10:0",
+            "network:tcp-connect:192.0.2.10:443-80",
+            "network:tcp-connect:192.0.2.10:443,",
+            "network:tcp-connect:192.0.2.10:443,,80",
+            "network:tcp-connect:192.0.2.10:-443",
+            "network:tcp-connect:192.0.2.10:https",
+        ] {
+            let error = scope_error(grant);
+            assert!(error.contains("E0513"), "{grant}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_read_is_refused() {
+        for grant in [
+            // Unbracketed IPv6 cannot be told apart from a port separator.
+            "network:tcp-connect:::1",
+            "network:tcp-connect:2001:db8::10:443",
+            "network:tcp-connect:[2001:db8::10",
+            "network:tcp-connect:[not-an-address]:443",
+            "network:tcp-connect:[[::1]]:443",
+            "network:tcp-connect:192.0.2.256:443",
+            "network:tcp-connect:has space.example:443",
+            "network:tcp-connect:-bad.example.com",
+            "network:tcp-connect:192.0.2.10,,192.0.2.11",
+            "network:tcp-connect:*,192.0.2.10",
+            "network:tcp-connect:",
+        ] {
+            let error = scope_error(grant);
+            assert!(error.contains("E0513"), "{grant}: {error}");
+        }
+    }
 
     // --- PathScope ---
 

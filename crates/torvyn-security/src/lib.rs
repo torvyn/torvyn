@@ -61,6 +61,7 @@ pub mod capability;
 pub mod error;
 pub mod guard;
 pub mod manifest;
+pub mod network;
 pub mod resolver;
 pub mod sandbox;
 pub mod tenant;
@@ -70,13 +71,16 @@ pub mod tenant;
 pub use audit::FileAuditSink;
 pub use audit::{AuditEvent, AuditEventKind, AuditSeverity, AuditSink, AuditSinkHandle};
 pub use audit::{NoopAuditSink, StdoutAuditSink};
-pub use capability::{Capability, CapabilityParseError, NetScope, PathScope, PoolScope, PortRange};
+pub use capability::{
+    Capability, CapabilityParseError, NetScope, PathScope, PoolScope, PortRange, KNOWN_CAPABILITIES,
+};
 pub use error::{AuditError, CapabilityResolutionError, ResolutionWarning, SandboxError};
 pub use guard::{CapabilityDenied, CapabilityGuard, HotPathCapabilities};
 pub use manifest::{ComponentCapabilities, OperatorGrants};
+pub use network::{AddressScope, NetworkPolicy, NetworkScopeError, SocketUse};
 pub use resolver::{DefaultCapabilityResolver, ResolutionResult, ResolvedCapabilitySet};
 pub use sandbox::{
-    CpuBudget, DefaultSandboxConfigurator, PreopenedDir, ResourceBudget, SandboxConfig,
+    CpuBudget, DefaultSandboxConfigurator, GrantError, PreopenedDir, ResourceBudget, SandboxConfig,
     SandboxConfigurator, WasiConfiguration,
 };
 pub use tenant::TenantId;

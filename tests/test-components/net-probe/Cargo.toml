@@ -1,0 +1,21 @@
+[package]
+name = "test-net-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Test source component: performs one network operation per lifecycle.init call and reports whether the sandbox allowed it."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen-rt = { version = "0.41", features = ["bitflags"] }
+
+[package.metadata.component]
+package = "torvyn:streaming"
+
+[package.metadata.component.target]
+path = "../../../crates/torvyn-contracts/wit/torvyn-streaming"
+world = "data-source"
+
+[workspace]

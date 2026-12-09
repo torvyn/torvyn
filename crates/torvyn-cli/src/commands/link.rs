@@ -117,6 +117,7 @@ pub async fn execute(
     // checks the artifacts a run would actually load.
     let components = ComponentIndex::new(project_dir, &manifest.components);
 
+    let invalid_grants = crate::commands::invalid_grants(&manifest.security);
     let mut flow_results = Vec::new();
     let mut all_linked = true;
 
@@ -189,7 +190,7 @@ pub async fn execute(
         let mut linker = torvyn_linker::PipelineLinker::new();
         let link_result = linker.link_topology_only(&topo);
 
-        let (linked, diags) = match link_result {
+        let (mut linked, mut diags) = match link_result {
             Ok(_) => (true, vec![]),
             Err(e) => {
                 let diag_strs = match &e {
@@ -203,6 +204,18 @@ pub async fn execute(
                 (false, diag_strs)
             }
         };
+
+        // A node's grants become its sandbox when `run` builds this flow, and
+        // a grant that cannot do so fails the run. The linker compares grants
+        // with requirements as strings, so it does not see that; check it
+        // here, so this command does not report a flow as linked that `run`
+        // will refuse.
+        for invalid in &invalid_grants {
+            if flow_def.nodes.contains_key(&invalid.node) {
+                linked = false;
+                diags.push(invalid.message());
+            }
+        }
 
         if !linked {
             all_linked = false;

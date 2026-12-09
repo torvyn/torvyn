@@ -135,7 +135,7 @@ fn test_filesystem_scoping_integration() {
     let result = DefaultCapabilityResolver::resolve(&caps, &grants).unwrap();
     assert_eq!(result.resolved.len(), 1);
 
-    let wasi = WasiConfiguration::from_resolved(&result.resolved);
+    let wasi = WasiConfiguration::from_resolved(&result.resolved).unwrap();
     assert_eq!(wasi.preopened_dirs.len(), 1);
     assert_eq!(wasi.preopened_dirs[0].host_path, "/data/input");
     assert!(wasi.preopened_dirs[0].read);

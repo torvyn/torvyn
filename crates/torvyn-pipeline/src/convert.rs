@@ -302,6 +302,76 @@ mod tests {
             .any(|e| matches!(e, PipelineError::SandboxConfigFailed { .. })));
     }
 
+    /// A network grant reaches the node's sandbox with its scope intact: the
+    /// scope used to be dropped on the way, leaving "network on".
+    #[test]
+    fn a_scoped_network_grant_reaches_the_sandbox_with_its_scope() {
+        use std::collections::BTreeMap;
+        use torvyn_config::CapabilityGrant;
+        use torvyn_security::SocketUse;
+
+        let flow = make_flow_def();
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            "source".to_owned(),
+            CapabilityGrant {
+                capabilities: vec!["network:tcp-connect:192.0.2.10:443".to_owned()],
+            },
+        );
+        let security = SecurityConfig {
+            grants,
+            ..SecurityConfig::default()
+        };
+
+        let topo =
+            flow_def_to_topology("test", &flow, &security, &ComponentIndex::empty()).unwrap();
+        let source = topo
+            .nodes()
+            .iter()
+            .find(|n| n.name() == "source")
+            .expect("source node exists");
+        let network = &source.config().wasi.network;
+        let inside = "192.0.2.10:443".parse().unwrap();
+        let outside = "192.0.2.10:80".parse().unwrap();
+        assert!(network.permits(inside, SocketUse::TcpConnect));
+        assert!(!network.permits(outside, SocketUse::TcpConnect));
+        assert!(!network.permits(inside, SocketUse::TcpBind));
+    }
+
+    /// `torvyn run` refuses a grant the sandbox cannot enforce, naming the
+    /// node, rather than build a sandbox that ignores the grant's scope.
+    #[test]
+    fn a_grant_scoped_to_a_host_name_fails_the_pipeline() {
+        use std::collections::BTreeMap;
+        use torvyn_config::CapabilityGrant;
+
+        let flow = make_flow_def();
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            "sink".to_owned(),
+            CapabilityGrant {
+                capabilities: vec!["network:tcp-connect:api.example.com:443".to_owned()],
+            },
+        );
+        let security = SecurityConfig {
+            grants,
+            ..SecurityConfig::default()
+        };
+
+        let errors =
+            flow_def_to_topology("test", &flow, &security, &ComponentIndex::empty()).unwrap_err();
+        let reason = errors
+            .iter()
+            .find_map(|e| match e {
+                PipelineError::SandboxConfigFailed {
+                    node_name, reason, ..
+                } if node_name == "sink" => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected the sink's grant to be refused: {errors:?}"));
+        assert!(reason.contains("E0532"), "{reason}");
+    }
+
     #[test]
     fn test_infer_role_from_interface() {
         assert_eq!(

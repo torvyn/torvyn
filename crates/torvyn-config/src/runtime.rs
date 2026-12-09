@@ -340,7 +340,7 @@ fn default_capability_policy() -> String {
 /// use torvyn_config::CapabilityGrant;
 ///
 /// let grant = CapabilityGrant {
-///     capabilities: vec!["filesystem:read:/data/*".into()],
+///     capabilities: vec!["filesystem:read:/data/input".into()],
 /// };
 /// assert_eq!(grant.capabilities.len(), 1);
 /// ```
@@ -351,8 +351,8 @@ pub struct CapabilityGrant {
     /// `"<domain>:<action>[:<scope>]"` form parsed by
     /// `torvyn_security::Capability` (and resolved into a WASI sandbox by
     /// `WasiConfiguration::from_grant_strings`).
-    /// E.g., `"filesystem:read:/data/*"`, `"network:tcp-connect:*"`,
-    /// `"environment:read"`.
+    /// E.g., `"filesystem:read:/data/input"`,
+    /// `"network:tcp-connect:192.0.2.10:443"`, `"environment:read"`.
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
