@@ -210,7 +210,7 @@ Torvyn exposes several metrics and diagnostic tools for understanding backpressu
 - `stream.queue.current_depth` — Current queue depth (a gauge).
 - `stream.queue.peak_depth` — Maximum queue depth observed.
 
-**In `torvyn bench` reports:** The scheduling section shows total backpressure events and queue peak across all streams. A pipeline with zero backpressure events under sustained load typically means the source is slower than the pipeline's processing capacity. Frequent backpressure events indicate a consumer bottleneck.
+**In `torvyn bench` reports:** The scheduling section shows the backpressure events in the measurement window, and each stream's peak queue depth against its capacity over the whole run. A pipeline with zero backpressure events under sustained load typically means the source is slower than the pipeline's processing capacity. Frequent backpressure events indicate a consumer bottleneck.
 
 **In `torvyn trace` output:** With `--show-backpressure`, trace output highlights backpressure events inline with element processing, showing which stream triggered, how long the producer was suspended, and how many elements were drained before the pressure was relieved.
 

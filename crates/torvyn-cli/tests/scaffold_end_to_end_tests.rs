@@ -116,6 +116,82 @@ fn scaffolded_pipeline_builds_and_runs() {
         "the run reported errors.\nstderr:\n{stderr}"
     );
 
+    // The summary counts each element once. It used to count invocations —
+    // three per element here, plus the source's final empty pull — and report
+    // 3 001 elements, and three times the throughput, for 1 000.
+    let printed = stdout
+        .lines()
+        .filter(|line| line.contains("HELLO, TORVYN!"))
+        .count() as u64;
+    assert_eq!(
+        reported_counts(&project),
+        (printed, printed),
+        "the summary must report each of the {printed} elements once, entering and delivered"
+    );
+
+    // 4b. `torvyn bench` reports what it measured, under the names the
+    //     manifest uses, and nothing it did not measure.
+    let bench = Command::cargo_bin("torvyn")
+        .unwrap()
+        .args([
+            "--format",
+            "json",
+            "bench",
+            "--warmup",
+            "0s",
+            "--duration",
+            "1s",
+        ])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+    let report = json_document(&String::from_utf8_lossy(&bench.get_output().stdout));
+    let data = &report["data"];
+    assert!(
+        data["throughput"]["elements_per_sec"].as_f64().unwrap() > 0.0,
+        "{data}"
+    );
+    let mut components: Vec<&str> = data["per_component"]
+        .as_array()
+        .expect("per-component rows")
+        .iter()
+        .map(|row| row["component"].as_str().unwrap())
+        .collect();
+    components.sort_unstable();
+    assert_eq!(components, ["sink", "source", "transform"], "{data}");
+    assert!(
+        data["resources"]["buffer_allocs"].as_u64().unwrap() > 0,
+        "{data}"
+    );
+    let reuse = data["resources"]["pool_reuse_pct"]
+        .as_f64()
+        .expect("a reuse rate");
+    assert!((0.0..=100.0).contains(&reuse), "{data}");
+    let queues: Vec<(&str, &str, u64)> = data["scheduling"]["queues"]
+        .as_array()
+        .expect("queue rows")
+        .iter()
+        .map(|q| {
+            (
+                q["from"].as_str().unwrap(),
+                q["to"].as_str().unwrap(),
+                q["capacity"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        queues,
+        [("source", "transform", 64), ("transform", "sink", 64)],
+        "{data}"
+    );
+    for unmeasured in ["peak_memory_bytes", "total_wakeups"] {
+        assert!(
+            !data.to_string().contains(unmeasured),
+            "bench reports {unmeasured}, which nothing measures: {data}"
+        );
+    }
+
     // 5. `torvyn pack` — one artifact per declared component, each a real
     //    gzipped tar rather than a JSON stub with a `.tar` extension.
     Command::cargo_bin("torvyn")
@@ -715,6 +791,13 @@ fn branching_flows_deliver_every_element_on_every_branch() {
             .success();
     }
     assert_each_printed_twice_in_step(&control, &printed_messages(&project), "fan-out");
+    // Each element entered once and reached both sinks.
+    let elements = control.len() as u64;
+    assert_eq!(
+        reported_counts(&project),
+        (elements, 2 * elements),
+        "fan-out"
+    );
 
     // Fan-in: a second source, `second`, feeding the same transform. Each
     // source produces the template's messages, so each prints twice — and in
@@ -744,6 +827,53 @@ fn branching_flows_deliver_every_element_on_every_branch() {
             .success();
     }
     assert_each_printed_twice_in_step(&control, &printed_messages(&project), "fan-in");
+    // Two sources entered an element each per message; each was delivered once.
+    assert_eq!(
+        reported_counts(&project),
+        (2 * elements, 2 * elements),
+        "fan-in"
+    );
+}
+
+/// Run the project with `--format json` and return what its summary reports:
+/// the elements its sources produced and its sinks' deliveries.
+fn reported_counts(project: &std::path::Path) -> (u64, u64) {
+    let run = Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["--format", "json", "run"])
+        .current_dir(project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+    let report = json_document(&String::from_utf8_lossy(&run.get_output().stdout));
+    let data = &report["data"];
+    assert!(
+        data.get("peak_memory_bytes").is_none(),
+        "the summary reports a peak memory nothing measures: {data}"
+    );
+    (
+        data["elements_processed"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no element count: {data}")),
+        data["elements_delivered"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no delivery count: {data}")),
+    )
+}
+
+/// The JSON document a command printed on stdout, after whatever the
+/// pipeline's own sinks printed there first.
+fn json_document(stdout: &str) -> serde_json::Value {
+    let start = if stdout.starts_with('{') {
+        0
+    } else {
+        stdout
+            .find("\n{")
+            .map(|newline| newline + 1)
+            .unwrap_or_else(|| panic!("no JSON document on stdout:\n{stdout}"))
+    };
+    serde_json::from_str(stdout[start..].trim())
+        .unwrap_or_else(|e| panic!("stdout does not end in one JSON document ({e}):\n{stdout}"))
 }
 
 /// Run the project and return the messages its sinks printed, in order.

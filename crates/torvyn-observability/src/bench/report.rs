@@ -109,6 +109,10 @@ pub struct ComponentBreakdownEntry {
 
 /// Generate a benchmark report from start and end snapshots.
 ///
+/// Everything is measured over the window between the two snapshots —
+/// counters and latency percentiles alike — so observations recorded before
+/// `start_snapshot` (a warmup) do not reach the report. See [`delta`].
+///
 /// # COLD PATH
 pub fn generate_report(
     pipeline_description: String,
@@ -175,13 +179,13 @@ pub fn generate_report(
         warmup_duration,
         warmup_elements,
         latency: LatencyReport {
-            p50_ns: end_snapshot.latency_p50_ns,
-            p95_ns: end_snapshot.latency_p95_ns,
-            p99_ns: end_snapshot.latency_p99_ns,
-            p999_ns: end_snapshot.latency_p999_ns,
-            min_ns: end_snapshot.latency_min_ns,
-            max_ns: end_snapshot.latency_max_ns,
-            mean_ns: end_snapshot.latency_mean_ns,
+            p50_ns: d.latency_p50_ns,
+            p95_ns: d.latency_p95_ns,
+            p99_ns: d.latency_p99_ns,
+            p999_ns: d.latency_p999_ns,
+            min_ns: d.latency_min_ns,
+            max_ns: d.latency_max_ns,
+            mean_ns: d.latency_mean_ns,
         },
         throughput: ThroughputReport {
             sustained_elements_per_sec: sustained,
@@ -328,6 +332,45 @@ mod tests {
         assert!((report.throughput.sustained_elements_per_sec - 100.0).abs() < 0.01);
         assert_eq!(report.data_movement.total_copies, 1000);
         assert_eq!(report.component_breakdown.len(), 2);
+    }
+
+    #[test]
+    fn test_generate_report_excludes_warmup_latency() {
+        let fm = FlowMetrics::new(
+            FlowId::new(1),
+            &[ComponentId::new(1)],
+            &[StreamId::new(1)],
+            0,
+        );
+        // Warmup: slow.
+        for _ in 0..1000 {
+            fm.end_to_end_latency.record(9_000_000);
+        }
+        let start = snapshot_flow(&fm);
+        // Measurement: fast.
+        for _ in 0..10 {
+            fm.end_to_end_latency.record(4_000);
+        }
+        let end = snapshot_flow(&fm);
+
+        let report = generate_report(
+            "test".into(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1000,
+            &start,
+            &end,
+            0,
+        );
+
+        assert!(report.latency.p50_ns <= 5_000, "{}", report.latency.p50_ns);
+        assert!(
+            report.latency.p999_ns <= 5_000,
+            "{}",
+            report.latency.p999_ns
+        );
+        assert!(report.latency.max_ns <= 5_000, "{}", report.latency.max_ns);
+        assert!((report.latency.mean_ns - 4_000.0).abs() < f64::EPSILON);
     }
 
     #[test]

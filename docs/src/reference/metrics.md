@@ -6,7 +6,8 @@ All Torvyn metrics are pre-allocated at flow creation time. Counters are `Atomic
 
 | Metric Name | Type | Unit | Labels | Description |
 |-------------|------|------|--------|-------------|
-| `flow.elements.total` | Counter | count | `flow_id` | Total stream elements processed. |
+| `flow.elements.total` | Counter | count | `flow_id` | Elements the flow's sources produced, each counted once however many stages it passes through. |
+| `flow.elements.delivered` | Derived | count | `flow_id` | Elements the flow's sinks consumed, one per element per sink — the number of `flow.latency` samples. |
 | `flow.elements.errors` | Counter | count | `flow_id` | Total elements that produced errors. |
 | `flow.latency` | Histogram | ns | `flow_id` | End-to-end latency per element (source entry to sink exit). |
 | `flow.throughput` | Derived | elements/s | `flow_id` | Computed from element count and wall time during export. |

@@ -1,7 +1,7 @@
 //! `torvyn run` — execute a pipeline locally.
 //!
 //! Instantiates the Torvyn host runtime, loads components, and runs
-//! the pipeline. Displays real-time throughput and summary on exit.
+//! the pipeline. Prints a summary when the flow ends.
 //!
 //! A pipeline that fails says so and exits non-zero. It used to exit 0 with a
 //! summary that mentioned only a bare error count: a flow whose first element
@@ -9,6 +9,14 @@
 //! peak memory, and returned success. The failure was recorded — the driver
 //! logs it and the reactor stores the reason — but the CLI installs no log
 //! subscriber and never asked the reactor, so nothing reached the user.
+//!
+//! The summary reports what was measured and nothing else. Its element count
+//! was the number of component invocations — three per element in a
+//! three-stage pipeline, plus the source's final empty pull — so a run of
+//! 1 000 elements reported 3 001 and three times the real throughput. Its
+//! duration was the command's own wait, which polls for the flow's end in
+//! 25 ms steps and so more than doubled a 26 ms run. And it printed a peak
+//! memory of `0 B` for every run, because nothing measures one.
 
 use crate::cli::RunArgs;
 use crate::errors::CliError;
@@ -17,20 +25,29 @@ use crate::output::{CommandResult, HumanRenderable, OutputContext};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 use torvyn_host::{CancellationReason, FlowOutcome, FlowStage};
+use torvyn_observability::FlowMetricsSnapshot;
 
 /// Result of `torvyn run`.
 #[derive(Debug, Serialize)]
 pub struct RunResult {
-    /// Total execution duration in seconds.
+    /// How long the flow ran, in seconds: as the runtime measured it, from
+    /// the flow entering `Running` to its terminal state, or — for a run
+    /// stopped early by `--timeout` or Ctrl+C — until it was stopped.
     pub duration_secs: f64,
-    /// Total elements processed.
+    /// Elements the flow's sources produced, each counted once however many
+    /// stages it passed through.
     pub elements_processed: u64,
-    /// Average throughput in elements/second.
+    /// Elements the flow's sinks consumed: one per element per sink.
+    ///
+    /// Fewer than `elements_processed` when a processor filtered elements out
+    /// or the flow stopped with elements in flight; a multiple of it when a
+    /// fan-out delivers each element to several sinks.
+    pub elements_delivered: u64,
+    /// Average throughput in elements/second: `elements_processed` over the
+    /// run's duration.
     pub throughput_elem_per_sec: f64,
     /// Total errors encountered.
     pub error_count: u64,
-    /// Peak memory usage in bytes (across all components).
-    pub peak_memory_bytes: u64,
     /// Flow name that was executed.
     pub flow_name: String,
     /// Number of components in the flow.
@@ -56,19 +73,19 @@ pub struct RunResult {
 impl HumanRenderable for RunResult {
     fn render_human(&self, ctx: &OutputContext) {
         terminal::print_header(ctx, "Summary");
-        terminal::print_kv(ctx, "Duration", &format!("{:.2}s", self.duration_secs));
+        terminal::print_kv(
+            ctx,
+            "Duration",
+            &terminal::format_duration(self.duration_secs),
+        );
         terminal::print_kv(ctx, "Elements", &format!("{}", self.elements_processed));
+        terminal::print_kv(ctx, "Delivered", &format!("{}", self.elements_delivered));
         terminal::print_kv(
             ctx,
             "Throughput",
             &format!("{:.0} elem/s", self.throughput_elem_per_sec),
         );
         terminal::print_kv(ctx, "Errors", &format!("{}", self.error_count));
-        terminal::print_kv(
-            ctx,
-            "Peak memory",
-            &terminal::format_bytes(self.peak_memory_bytes),
-        );
         // The state is what says whether the numbers above describe a
         // completed pipeline or one that stopped partway through.
         terminal::print_kv(ctx, "Flow state", &self.flow_state);
@@ -95,7 +112,7 @@ impl HumanRenderable for RunResult {
 /// - Components must be compiled (or builds are triggered implicitly).
 ///
 /// # Postconditions
-/// - Pipeline runs to completion (or until limit/timeout/Ctrl+C).
+/// - Pipeline runs to completion (or until `--timeout` or Ctrl+C).
 /// - Returns summary statistics.
 ///
 /// # Errors
@@ -231,18 +248,13 @@ pub async fn execute(
 
     // Report the flow's recorded metrics. The collector retains a flow's
     // metrics after it terminates, so the snapshot is available post-shutdown.
-    let result = match host.observability().snapshot(flow_id) {
-        Some(snapshot) => build_run_result(
-            flow_name.clone(),
-            elapsed,
-            snapshot.elements_total,
-            snapshot.errors_total,
-            snapshot.components.len(),
-            snapshot.streams.len(),
-            outcome.as_ref(),
-        ),
-        None => build_run_result(flow_name.clone(), elapsed, 0, 0, 0, 0, outcome.as_ref()),
-    };
+    let counts = host
+        .observability()
+        .snapshot(flow_id)
+        .as_ref()
+        .map(RunCounts::from_snapshot)
+        .unwrap_or_default();
+    let result = build_run_result(flow_name.clone(), elapsed, counts, outcome.as_ref());
 
     let elements = result.elements_processed;
     let command_result = CommandResult {
@@ -319,36 +331,67 @@ pub(crate) fn describe_failure(
     }
 }
 
+/// What a flow's recorded metrics say it did. All zero when the flow has no
+/// metrics — it never registered with the collector.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RunCounts {
+    /// Elements the sources produced.
+    elements_processed: u64,
+    /// Elements the sinks consumed.
+    elements_delivered: u64,
+    /// Failed invocations.
+    error_count: u64,
+    /// Stages the metrics cover.
+    component_count: usize,
+    /// Stream connections the metrics cover.
+    edge_count: usize,
+}
+
+impl RunCounts {
+    /// Read the counts from a flow's metrics snapshot. COLD PATH.
+    fn from_snapshot(snapshot: &FlowMetricsSnapshot) -> Self {
+        Self {
+            elements_processed: snapshot.elements_total,
+            elements_delivered: snapshot.elements_delivered,
+            error_count: snapshot.errors_total,
+            component_count: snapshot.components.len(),
+            edge_count: snapshot.streams.len(),
+        }
+    }
+}
+
 /// Assemble the run summary from a flow's recorded metrics.
 ///
+/// `waited` is how long the command waited for the flow. The duration
+/// reported is the flow's own, when it ran to an end and the runtime measured
+/// it: the wait also counts the polling interval in which the end was
+/// noticed, which for a short flow is most of it. A flow stopped early has
+/// not finished, so the wait — until it was stopped — is its duration.
+///
 /// COLD PATH — called once when a run finishes.
-#[allow(clippy::too_many_arguments)]
 fn build_run_result(
     flow_name: String,
-    duration: Duration,
-    elements_processed: u64,
-    error_count: u64,
-    component_count: usize,
-    edge_count: usize,
+    waited: Duration,
+    counts: RunCounts,
     outcome: Option<&FlowOutcome>,
 ) -> RunResult {
+    let duration = outcome.and_then(|o| o.duration).unwrap_or(waited);
     let duration_secs = duration.as_secs_f64();
     let throughput_elem_per_sec = if duration_secs > 0.0 {
-        elements_processed as f64 / duration_secs
+        counts.elements_processed as f64 / duration_secs
     } else {
         0.0
     };
 
     RunResult {
         duration_secs,
-        elements_processed,
+        elements_processed: counts.elements_processed,
+        elements_delivered: counts.elements_delivered,
         throughput_elem_per_sec,
-        error_count,
-        // Per-flow peak memory is not yet tracked by the collector.
-        peak_memory_bytes: 0,
+        error_count: counts.error_count,
         flow_name,
-        component_count,
-        edge_count,
+        component_count: counts.component_count,
+        edge_count: counts.edge_count,
         // A flow the host has no record of is reported as unknown rather than
         // assumed to have completed.
         flow_state: outcome
@@ -505,6 +548,7 @@ mod tests {
         FlowOutcome {
             state: FlowState::Completed,
             reason: Some(CancellationReason::SourceComplete),
+            duration: None,
         }
     }
 
@@ -515,6 +559,7 @@ mod tests {
                 component: ComponentId::new(component),
                 error,
             }),
+            duration: None,
         }
     }
 
@@ -526,34 +571,133 @@ mod tests {
         }
     }
 
+    fn counts(elements_processed: u64, elements_delivered: u64, error_count: u64) -> RunCounts {
+        RunCounts {
+            elements_processed,
+            elements_delivered,
+            error_count,
+            component_count: 4,
+            edge_count: 3,
+        }
+    }
+
     #[test]
     fn test_build_run_result_maps_metrics_and_throughput() {
         let outcome = completed();
         let result = build_run_result(
             "pipeline".into(),
             Duration::from_secs(2),
-            100,
-            3,
-            4,
-            3,
+            counts(100, 200, 3),
             Some(&outcome),
         );
         assert_eq!(result.flow_name, "pipeline");
         assert_eq!(result.elements_processed, 100);
+        assert_eq!(result.elements_delivered, 200);
         assert_eq!(result.error_count, 3);
         assert_eq!(result.component_count, 4);
         assert_eq!(result.edge_count, 3);
         assert_eq!(result.duration_secs, 2.0);
-        // 100 elements over 2 seconds.
+        // 100 elements over 2 seconds: throughput counts elements in, not
+        // deliveries out.
         assert!((result.throughput_elem_per_sec - 50.0).abs() < f64::EPSILON);
+    }
+
+    /// The command waits for a flow in 25 ms polling steps, so its own clock
+    /// overstates a short flow's duration — a 26 ms flow measured 60 ms, and
+    /// its throughput read at less than half the real rate. The runtime's
+    /// measurement is the one reported when there is one.
+    #[test]
+    fn test_build_run_result_prefers_the_flows_own_duration() {
+        let outcome = FlowOutcome {
+            duration: Some(Duration::from_millis(25)),
+            ..completed()
+        };
+        let result = build_run_result(
+            "f".into(),
+            Duration::from_millis(60),
+            counts(1_000, 1_000, 0),
+            Some(&outcome),
+        );
+        assert!((result.duration_secs - 0.025).abs() < 1e-9);
+        assert!((result.throughput_elem_per_sec - 40_000.0).abs() < 1e-6);
+    }
+
+    /// A flow stopped by `--timeout` or Ctrl+C was still running when it was
+    /// asked how it ended, so it has no duration of its own yet: the run
+    /// lasted as long as the command waited.
+    #[test]
+    fn test_build_run_result_uses_the_wait_for_a_flow_stopped_early() {
+        let still_running = FlowOutcome {
+            state: FlowState::Running,
+            reason: None,
+            duration: None,
+        };
+        let result = build_run_result(
+            "f".into(),
+            Duration::from_secs(4),
+            counts(800, 790, 0),
+            Some(&still_running),
+        );
+        assert_eq!(result.duration_secs, 4.0);
+        assert_eq!(result.throughput_elem_per_sec, 200.0);
     }
 
     #[test]
     fn test_build_run_result_zero_duration_has_zero_throughput() {
         // A zero-duration run must not divide by zero.
-        let result = build_run_result("empty".into(), Duration::ZERO, 0, 0, 0, 0, None);
+        let result = build_run_result("empty".into(), Duration::ZERO, RunCounts::default(), None);
         assert_eq!(result.throughput_elem_per_sec, 0.0);
         assert_eq!(result.elements_processed, 0);
+    }
+
+    #[test]
+    fn test_run_counts_read_elements_at_entry_and_deliveries_at_sinks() {
+        let fm = torvyn_observability::metrics::flow_metrics::FlowMetrics::new(
+            torvyn_types::FlowId::new(1),
+            &[
+                torvyn_types::ComponentId::new(1),
+                torvyn_types::ComponentId::new(2),
+                torvyn_types::ComponentId::new(3),
+            ],
+            &[
+                torvyn_types::StreamId::new(0),
+                torvyn_types::StreamId::new(1),
+            ],
+            0,
+        );
+        fm.elements_total.increment(10);
+        for _ in 0..7 {
+            fm.end_to_end_latency.record(1_000);
+        }
+        fm.errors_total.increment(2);
+        let snapshot = torvyn_observability::metrics::snapshot_flow(&fm);
+
+        assert_eq!(
+            RunCounts::from_snapshot(&snapshot),
+            RunCounts {
+                elements_processed: 10,
+                elements_delivered: 7,
+                error_count: 2,
+                component_count: 3,
+                edge_count: 2,
+            }
+        );
+    }
+
+    /// The summary carries only what was measured. Peak memory was printed as
+    /// `0 B` for every run; nothing measures it.
+    #[test]
+    fn test_run_result_reports_no_peak_memory() {
+        let result = build_run_result(
+            "f".into(),
+            Duration::from_secs(1),
+            counts(1, 1, 0),
+            Some(&completed()),
+        );
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json.get("peak_memory_bytes").is_none(), "{json}");
+        assert_eq!(json["elements_processed"], 1);
+        assert_eq!(json["elements_delivered"], 1);
     }
 
     /// The summary must say which state the flow ended in. Without it the
@@ -565,10 +709,7 @@ mod tests {
         let result = build_run_result(
             "f".into(),
             Duration::from_secs(1),
-            10,
-            0,
-            2,
-            1,
+            counts(2, 2, 1),
             Some(&outcome),
         );
         assert_eq!(result.flow_state, "Completed");
@@ -582,7 +723,12 @@ mod tests {
     /// than assumed to have completed.
     #[test]
     fn an_unknown_outcome_is_not_reported_as_success() {
-        let result = build_run_result("f".into(), Duration::from_secs(1), 0, 0, 0, 0, None);
+        let result = build_run_result(
+            "f".into(),
+            Duration::from_secs(1),
+            RunCounts::default(),
+            None,
+        );
         assert_eq!(result.flow_state, "unknown");
         assert!(result.flow_stopped_because.is_none());
     }
@@ -634,6 +780,7 @@ mod tests {
             reason: Some(CancellationReason::ResourceExhaustion {
                 detail: "buffer pool empty".into(),
             }),
+            duration: None,
         };
         let message = describe_failure("main", &outcome, &[]);
         assert!(message.contains("buffer pool empty"), "{message}");
@@ -641,6 +788,7 @@ mod tests {
         let no_reason = FlowOutcome {
             state: FlowState::Failed,
             reason: None,
+            duration: None,
         };
         assert!(describe_failure("main", &no_reason, &[]).contains("failed"));
     }

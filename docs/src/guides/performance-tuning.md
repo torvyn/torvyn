@@ -20,15 +20,15 @@ torvyn bench --duration 30s --warmup 5s
 
 ## Reading and Interpreting Benchmark Reports
 
-**Throughput section:** Elements per second and bytes per second. If throughput is lower than expected, the bottleneck is either a slow component, queue contention, or insufficient CPU threads.
+**Throughput section:** Elements the sources produced per second, deliveries to sinks per second (one per element per sink), and bytes copied across component boundaries per second. If throughput is lower than expected, the bottleneck is either a slow component, queue contention, or insufficient CPU threads.
 
 **Latency section:** p50, p90, p95, p99, p999, and max. A large gap between p50 and p99 indicates tail latency variance — occasional slow processing caused by backpressure episodes, fuel exhaustion, or component-internal causes.
 
 **Per-component latency:** Identifies the slowest stage. The component with the highest p50 latency is usually the throughput bottleneck.
 
-**Resources section:** Buffer allocations, pool reuse rate, total copies, and peak memory. A low pool reuse rate (< 80%) suggests the pool is undersized. High copy counts with a high copy-amplification ratio suggest unnecessary data access patterns.
+**Resources section:** Buffer allocations, pool reuse rate, and total copies. The pool reuse rate is the share of allocations a buffer pool served; the rest fell back to the system allocator because the pool for their size was empty. A low rate (< 80%) suggests the pool is undersized. Copy counts well above what the components' payload reads and writes account for suggest unnecessary data access patterns.
 
-**Scheduling section:** Total wakeups, backpressure events, and queue peak. Frequent backpressure events indicate a consumer bottleneck. A queue peak near capacity suggests the queue is appropriately sized (the pipeline is backpressure-aware). A queue peak far below capacity suggests the producer is slower than the consumer.
+**Scheduling section:** Backpressure events, and each stream connection's peak queue depth against its configured capacity. The peak covers the whole run, warmup included: a high-water mark cannot be split at the end of the warmup. Frequent backpressure events indicate a consumer bottleneck. A queue peak near capacity suggests the queue is appropriately sized (the pipeline is backpressure-aware). A queue peak far below capacity suggests the producer is slower than the consumer.
 
 ## Identifying Bottlenecks
 

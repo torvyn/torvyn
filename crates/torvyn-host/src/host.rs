@@ -17,9 +17,11 @@ use tracing::{info, warn};
 use torvyn_config::FlowDef;
 use torvyn_engine::{WasmtimeEngine, WasmtimeInvoker};
 use torvyn_observability::ObservabilityCollector;
-use torvyn_pipeline::{flow_def_to_topology, instantiate_pipeline, ComponentIndex};
+use torvyn_pipeline::{
+    flow_def_to_topology, instantiate_pipeline, ComponentIndex, PipelineTopology,
+};
 use torvyn_reactor::{cancellation::CancellationReason, FlowOutcome, ReactorHandle};
-use torvyn_types::{ComponentId, ComponentRole, FlowId, FlowState};
+use torvyn_types::{ComponentId, ComponentRole, FlowId, FlowState, StreamId, DEFAULT_QUEUE_DEPTH};
 
 use crate::builder::HostConfig;
 use crate::error::{HostError, StartupError, StartupStage};
@@ -57,6 +59,12 @@ pub struct FlowRecord {
     /// mapping here is what lets a trace or a report say "hello-source"
     /// rather than "component-1".
     pub stages: Vec<FlowStage>,
+
+    /// The flow's stream connections, in topology edge order.
+    ///
+    /// Observability records each stream by [`StreamId`] alone; this is what
+    /// says which two stages a stream connects and how deep its queue is.
+    pub streams: Vec<FlowStream>,
 }
 
 /// One stage of a running flow: the identity observability records it under,
@@ -87,6 +95,72 @@ impl FlowStage {
             ComponentRole::Router => "route",
         }
     }
+}
+
+/// One stream connection of a running flow: the queue between two stages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowStream {
+    /// The stream identity used in metrics.
+    pub stream_id: StreamId,
+    /// The producing node's name, from the pipeline topology.
+    pub from: String,
+    /// The consuming node's name, from the pipeline topology.
+    pub to: String,
+    /// How many elements the stream's queue holds: the edge's `queue_depth`,
+    /// or the runtime default when the edge sets none.
+    pub capacity: usize,
+}
+
+/// The stages of `topology`, under the identities the reactor gives them.
+///
+/// `instantiate_pipeline` assigns `ComponentId::new(index + 1)` walking
+/// `topology.nodes()` in order; mirroring that here keeps the mapping from
+/// recorded component identity back to node name authoritative rather than
+/// reconstructed by a caller.
+///
+/// COLD PATH — once per flow.
+fn flow_stages(topology: &PipelineTopology) -> Vec<FlowStage> {
+    topology
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(index, node)| FlowStage {
+            component_id: ComponentId::new((index as u64).saturating_add(1)),
+            name: node.name().to_owned(),
+            role: node.role(),
+        })
+        .collect()
+}
+
+/// The stream connections of `topology`, under the identities the reactor
+/// gives them.
+///
+/// The reactor numbers streams by connection index, and `instantiate_pipeline`
+/// builds one connection per topology edge, in order. A queue's capacity is
+/// the edge's `queue_depth` or, when the edge sets none, the flow default
+/// `FlowConfig::default_with_topology` installs — [`DEFAULT_QUEUE_DEPTH`].
+///
+/// COLD PATH — once per flow.
+fn flow_streams(topology: &PipelineTopology) -> Vec<FlowStream> {
+    let name = |index: usize| {
+        topology
+            .node(index)
+            .map_or_else(String::new, |node| node.name().to_owned())
+    };
+    topology
+        .edges()
+        .iter()
+        .enumerate()
+        .map(|(index, edge)| FlowStream {
+            stream_id: StreamId::new(index as u64),
+            from: name(edge.from_node()),
+            to: name(edge.to_node()),
+            capacity: edge
+                .edge_config()
+                .queue_depth
+                .unwrap_or(DEFAULT_QUEUE_DEPTH),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -344,25 +418,12 @@ impl TorvynHost {
             })?;
 
         let flow_id = handle.flow_id();
-        // `instantiate_pipeline` assigns `ComponentId::new(index + 1)` walking
-        // `topology.nodes()` in order; mirroring that here keeps the mapping
-        // from recorded component identity back to node name authoritative
-        // rather than reconstructed by a caller.
-        let stages: Vec<FlowStage> = topology
-            .nodes()
-            .iter()
-            .enumerate()
-            .map(|(index, node)| FlowStage {
-                component_id: ComponentId::new((index as u64).saturating_add(1)),
-                name: node.name().to_owned(),
-                role: node.role(),
-            })
-            .collect();
         let record = FlowRecord {
             flow_id,
             name: flow_name.to_owned(),
             state: FlowState::Running,
-            stages,
+            stages: flow_stages(&topology),
+            streams: flow_streams(&topology),
         };
 
         self.flows.write().await.insert(flow_id, record);
@@ -463,6 +524,7 @@ impl TorvynHost {
                 FlowState::Completed
             },
             reason: None,
+            duration: None,
         })
     }
 
@@ -691,6 +753,101 @@ mod tests {
             .build()
             .await
             .expect("host must build")
+    }
+
+    /// `source -> transform -> sink`, plus a fan-out branch `source -> audit`
+    /// whose queue is eight deep.
+    fn fan_out_topology() -> PipelineTopology {
+        use torvyn_pipeline::{EdgeConfig, NodeConfig, PipelineTopologyBuilder};
+        PipelineTopologyBuilder::new("fan-out")
+            .add_node(
+                "source",
+                ComponentRole::Source,
+                "mock://s",
+                NodeConfig::default(),
+            )
+            .add_node(
+                "transform",
+                ComponentRole::Processor,
+                "mock://t",
+                NodeConfig::default(),
+            )
+            .add_node(
+                "sink",
+                ComponentRole::Sink,
+                "mock://k",
+                NodeConfig::default(),
+            )
+            .add_node(
+                "audit",
+                ComponentRole::Sink,
+                "mock://a",
+                NodeConfig::default(),
+            )
+            .add_edge("source", "output", "transform", "input")
+            .add_edge("transform", "output", "sink", "input")
+            .add_edge_with_config(
+                "source",
+                "output",
+                "audit",
+                "input",
+                EdgeConfig {
+                    queue_depth: Some(8),
+                    ..EdgeConfig::default()
+                },
+            )
+            .build()
+            .expect("the topology under test is valid")
+    }
+
+    #[test]
+    fn test_flow_stages_mirror_the_component_ids_instantiation_assigns() {
+        let stages = flow_stages(&fan_out_topology());
+        let named: Vec<(u64, &str, ComponentRole)> = stages
+            .iter()
+            .map(|s| (s.component_id.as_u64(), s.name.as_str(), s.role))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (1, "source", ComponentRole::Source),
+                (2, "transform", ComponentRole::Processor),
+                (3, "sink", ComponentRole::Sink),
+                (4, "audit", ComponentRole::Sink),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_flow_streams_name_each_edge_and_its_queue_capacity() {
+        let streams = flow_streams(&fan_out_topology());
+        let stream = |id: u64, from: &str, to: &str, capacity: usize| FlowStream {
+            stream_id: StreamId::new(id),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            capacity,
+        };
+        assert_eq!(
+            streams,
+            [
+                stream(0, "source", "transform", DEFAULT_QUEUE_DEPTH),
+                stream(1, "transform", "sink", DEFAULT_QUEUE_DEPTH),
+                stream(2, "source", "audit", 8),
+            ]
+        );
+    }
+
+    /// `flow_streams` reports an edge without a `queue_depth` at the flow's
+    /// default capacity. That default is the reactor's to choose, so this
+    /// fails if the reactor ever chooses differently.
+    #[test]
+    fn test_reported_default_capacity_is_the_one_the_reactor_applies() {
+        let config =
+            torvyn_reactor::FlowConfig::default_with_topology(torvyn_reactor::FlowTopology {
+                stages: Vec::new(),
+                connections: Vec::new(),
+            });
+        assert_eq!(config.default_queue_capacity, DEFAULT_QUEUE_DEPTH);
     }
 
     #[tokio::test]

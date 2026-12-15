@@ -491,7 +491,7 @@ Run `torvyn bench --duration 5s` and examine the Resources section of the report
 
 - **Buffer allocations** from the source (one per event) and the enricher (one per event — it creates a new buffer for enriched output).
 - **Total copies** from the enricher's `read_all()` call and the filter's `read_all()` call.
-- **Pool reuse rate** showing how effectively the runtime's buffer pool recycles allocations.
+- **Pool reuse rate** — the share of those allocations the runtime's buffer pools served by reusing a buffer, rather than falling back to the system allocator.
 
 This is the resource ownership accounting described in the Torvyn design: every allocation, copy, and deallocation is tracked and reported. You can use this data to identify optimization opportunities — for example, if a processor could use buffer metadata instead of reading the full payload, it would eliminate a copy.
 
@@ -501,4 +501,4 @@ This is the resource ownership accounting described in the Torvyn design: every 
 - **Copy accounting** — every `read_all()` is a measured copy visible in benchmarks and traces.
 - **Filter efficiency** — the priority filter drops events without allocating output buffers.
 - **Enrichment pattern** — read input, compute new fields, write to a new buffer, transfer ownership.
-- **Resource lifecycle visibility** — `torvyn bench` reports exactly how many buffers were allocated, reused, and copied.
+- **Resource lifecycle visibility** — `torvyn bench` reports how many buffers were allocated, how many of those a pool served, and how many copies were made.

@@ -798,22 +798,24 @@ torvyn run
 Expected output:
 
 ```
+▶ Running flow "main"
+
 [hello-sink] seq=0: Hello, World! (message 1)
 [hello-sink] seq=1: Hello, World! (message 2)
 [hello-sink] seq=2: Hello, World! (message 3)
 [hello-sink] seq=3: Hello, World! (message 4)
 [hello-sink] seq=4: Hello, World! (message 5)
-[hello-sink] Stream complete.
-[hello-sink] Received 5 messages total.
 
-Pipeline Summary
-================
-  Flow:       main
-  Duration:   0.003s
-  Elements:   5
-  Throughput: 1,667 elem/s
-  Errors:     0
+  ── Summary ─────────────────────────────────────────────────
+  Duration:  140µs
+  Elements:  5
+  Delivered:  5
+  Throughput:  35651 elem/s
+  Errors:  0
+  Flow state:  Completed
 ```
+
+`Elements` counts what the source produced and `Delivered` what the sink consumed. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Duration` is the flow's own, as the runtime measured it.
 
 ### Useful options
 
@@ -913,36 +915,44 @@ torvyn bench --duration 10s --warmup 2s
 ```
 
 ```
-Benchmark Report: flow=main
-════════════════════════════
+▶ Benchmarking flow "main" (warmup: 2s, duration: 10s)
 
-Throughput
-  Elements/sec:  42,350
-  Bytes/sec:     1.18 MB/s
+  ── Throughput ──────────────────────────────────────────────
+  Measured over:  148µs
+  Elements/s:  33793
+  Delivered/s:  33793
+  Copied/s:  1.6 MiB
 
-Latency (µs)
-  P50:    4.2
-  P90:    6.1
-  P95:    7.8
-  P99:   12.3
-  P999:  28.7
-  Max:   45.2
+  ── Latency (µs) ────────────────────────────────────────────
+  p50:  5.0
+  p90:  47.0
+  p95:  47.0
+  p99:  47.0
+  p999:  47.0
+  max:  47.0
 
-Per-Component Latency (µs)
-  hello-source::pull()     P50: 2.1    P99: 5.4
-  hello-sink::push()       P50: 1.8    P99: 4.9
+  ── Per-Component Latency (µs, p50) ─────────────────────────
+  sink:  5.0
+  source:  2.0
 
-Resources
-  Buffer allocs:       423,500
-  Pool reuse:          98.2%
-  Total copies:        423,500
-  Peak memory:         2.1 MB
+  ── Resources ───────────────────────────────────────────────
+  Buffer allocs:  5
+  Pool reuse rate:  100.0%
+  Total copies:  10
 
-Scheduling
-  Wakeups:             423,500
-  Backpressure events: 0
-  Queue peak:          1/16
+  ── Scheduling ──────────────────────────────────────────────
+  Backpressure events:  0
+
+  ── Queue Peaks (whole run) ─────────────────────────────────
+  source → sink:  1 / 64
+
+  Result saved to: ./.torvyn/bench/2026-12-15T12-58-23.json
+warning: Flow "main" completed during warmup, after 148µs. It has a finite source, so there was no sustained load to measure; the report covers the whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose source does not terminate.
 ```
+
+The sink's lines are omitted above. This pipeline's source produces five elements and stops, long before the warmup ends, so there is no sustained load to measure: the report covers the whole run and the warning says so. With five samples, every percentile above p50 is simply the slowest of them. A benchmark worth reading needs a source that does not terminate.
+
+Every figure covers the measurement window that follows the warmup, except each queue's peak, which is a high-water mark and covers the whole run. The report contains only what the runtime measures.
 
 ### Save and compare benchmarks
 

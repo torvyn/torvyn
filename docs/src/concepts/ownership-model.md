@@ -268,6 +268,6 @@ The copy amplification metric — the ratio of total payload bytes copied to tot
 
 **Pre-allocate output buffers at the right size.** When calling `buffer-allocator.allocate(capacity-hint)`, providing an accurate capacity hint lets the pool system select the best-fit buffer tier, avoiding waste (oversized buffers) and reallocation (undersized buffers).
 
-**Monitor pool reuse rate.** The `pool_reuse_rate` metric (returned buffers / allocated buffers) indicates how effectively buffers are being recycled. A rate below 80% suggests that buffers are being lost to fallback allocation, which typically means the pool is undersized for the workload. Adjust pool sizes in the host configuration.
+**Monitor pool reuse rate.** `torvyn bench` reports the share of buffer allocations a pool served by reusing a buffer. A rate below 80% means many allocations fell back to the system allocator, which typically means the pool is undersized for the workload. Adjust pool sizes in the host configuration.
 
 **Monitor copy amplification.** Use `torvyn bench` to measure the copy amplification metric for your pipeline. If a component is producing more copies than expected, review whether it is reading payload bytes unnecessarily or whether a metadata-only routing path is possible.

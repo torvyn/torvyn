@@ -3055,6 +3055,7 @@ dependencies = [
  "torvyn-observability",
  "torvyn-packaging",
  "torvyn-pipeline",
+ "torvyn-resources",
  "torvyn-security",
  "torvyn-types",
 ]

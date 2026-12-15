@@ -513,32 +513,46 @@ torvyn run --config source.batch_size=50 --config sink.flush_interval=1s
 
 **Human:**
 
+For a five-element flow from a hello-world source to a sink that prints each element:
+
 ```
-▶ Running flow "my-pipeline"
+▶ Running flow "main"
+
+Hello, Torvyn! (1)
+Hello, Torvyn! (2)
+Hello, Torvyn! (3)
+Hello, Torvyn! (4)
+Hello, Torvyn! (5)
 
   ── Summary ─────────────────────────────────────────────────
-  Duration:     2.34s
-  Elements:     1000
-  Throughput:   427 elem/s
-  Errors:       0
-  Peak memory:  4.2 MiB
+  Duration:  132µs
+  Elements:  5
+  Delivered:  5
+  Throughput:  37879 elem/s
+  Errors:  0
+  Flow state:  Completed
 ```
 
-**JSON:**
+`Elements` counts what the sources produced, each element once however many stages it passes through; `Delivered` counts what the sinks consumed, one per element per sink. `Duration` is the flow's own, as the runtime measured it — or, for a run stopped early by `--timeout` or Ctrl+C, the time until it was stopped.
+
+**JSON** (the same flow, run again):
 
 ```json
 {
   "success": true,
   "command": "run",
   "data": {
-    "duration_secs": 2.34,
-    "elements_processed": 1000,
-    "throughput_elem_per_sec": 427.0,
+    "duration_secs": 0.000142291,
+    "elements_processed": 5,
+    "elements_delivered": 5,
+    "throughput_elem_per_sec": 35139.256874995604,
     "error_count": 0,
-    "peak_memory_bytes": 4404019,
-    "flow_name": "my-pipeline",
-    "component_count": 3,
-    "edge_count": 2
+    "flow_name": "main",
+    "component_count": 2,
+    "edge_count": 1,
+    "flow_state": "Completed",
+    "flow_stopped_because": "source completed",
+    "failed": false
   }
 }
 ```
@@ -718,18 +732,18 @@ sequenceDiagram
 
     rect rgb(255, 245, 200)
         Note over CLI,Flow: Warmup Phase (excluded from results)
-        CLI->>CLI: sleep(warmup)
+        CLI->>CLI: wait for warmup, or until the flow ends
+        CLI->>Host: Snapshot metrics and buffer pools
     end
 
     rect rgb(200, 255, 200)
         Note over CLI,Flow: Measurement Phase
-        CLI->>CLI: start timer
-        CLI->>CLI: sleep(duration)
-        CLI->>CLI: stop timer
+        CLI->>CLI: wait for duration, or until the flow ends
+        CLI->>Host: Snapshot metrics and buffer pools
     end
 
     CLI->>Host: Shutdown
-    CLI->>CLI: Collect metrics
+    CLI->>CLI: Report the difference between the snapshots
     CLI->>CLI: Save to .torvyn/bench/
     CLI->>CLI: Render report
 ```
@@ -757,81 +771,110 @@ torvyn bench --report-format markdown --report report.md
 
 **Human:**
 
+For the three-stage pipeline the [quickstart](../docs/src/getting-started/quickstart.md) builds — a source of 1,000 greetings, a transform, and a printing sink (its output omitted here):
+
 ```
-▶ Benchmarking flow "my-pipeline" (warmup: 2s, duration: 10s)
+▶ Benchmarking flow "main" (warmup: 2s, duration: 5s)
 
   ── Throughput ──────────────────────────────────────────────
-  Elements/s:  12500
-  Bytes/s:     6.1 MiB
+  Measured over:  7.0ms
+  Elements/s:  143678
+  Delivered/s:  143678
+  Copied/s:  10.9 MiB
 
-  ── Latency (µs) ───────────────────────────────────────────
-  p50:   42.3
-  p90:   67.8
-  p95:   89.1
-  p99:   134.5
-  p999:  312.7
-  max:   1023.4
+  ── Latency (µs) ────────────────────────────────────────────
+  p50:  4.0
+  p90:  7.4
+  p95:  8.8
+  p99:  9.9
+  p999:  88.0
+  max:  88.0
 
-  ── Per-Component Latency (µs, p50) ────────────────────────
-  csv-source:   15.2
-  tokenizer:    18.4
-  json-sink:    8.7
+  ── Per-Component Latency (µs, p50) ─────────────────────────
+  sink:  3.6
+  source:  1.8
+  transform:  1.8
 
   ── Resources ───────────────────────────────────────────────
-  Buffer allocs:    125000
-  Pool reuse rate:  87.3%
-  Total copies:     375000
-  Peak memory:      8.2 MiB
+  Buffer allocs:  2000
+  Pool reuse rate:  100.0%
+  Total copies:  4000
 
   ── Scheduling ──────────────────────────────────────────────
-  Total wakeups:        250000
-  Backpressure events:  42
-  Queue peak:           48 / 64
+  Backpressure events:  0
 
-  Result saved to: .torvyn/bench/2024-01-15T10-30-00.json
+  ── Queue Peaks (whole run) ─────────────────────────────────
+  source → transform:  1 / 64
+  transform → sink:  1 / 64
+
+  Result saved to: ./.torvyn/bench/2026-12-15T12-54-14.json
+warning: Flow "main" completed during warmup, after 7.0ms. It has a finite source, so there was no sustained load to measure; the report covers the whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose source does not terminate.
 ```
 
-**JSON:**
+Every figure covers the measurement window: counters, buffer allocations, and latency percentiles alike, so the warmup reaches none of them. The exception is a queue's peak — a high-water mark, which cannot be split at the end of the warmup — and its section header says it covers the whole run. A queue's capacity is the one its stream connection was configured with.
+
+`Elements/s` counts what the sources produced, each element once; `Delivered/s` counts deliveries to sinks, one per element per sink, so a fan-out to two sinks delivers twice the elements it takes in. `Pool reuse rate` is the share of buffer allocations a pool served rather than the system allocator; it reads `n/a` when nothing was allocated. Latency percentiles are estimates from a fixed-bucket histogram, bounded by the latencies actually observed. Nothing is reported that the runtime does not measure: there is no peak-memory or scheduler-wakeup figure.
+
+The flow above finishes in milliseconds, long before the warmup ends, so the report covers its whole run and a warning says so. A flow that finishes during the measurement window ends the window there, with a warning of its own. To benchmark under sustained load, use a source that does not terminate.
+
+**JSON** (a five-element flow from a hello-world source to a printing sink, its output omitted):
 
 ```json
 {
   "success": true,
   "command": "bench",
   "data": {
-    "flow_name": "my-pipeline",
-    "warmup_secs": 2.0,
-    "measurement_secs": 10.0,
+    "flow_name": "main",
+    "warmup_secs": 0.0,
+    "measurement_secs": 0.000150917,
     "throughput": {
-      "elements_per_sec": 12500.0,
-      "bytes_per_sec": 6400000.0
+      "elements_per_sec": 33130.7937475566,
+      "deliveries_per_sec": 33130.7937475566,
+      "copied_bytes_per_sec": 1192708.5749120377
     },
     "latency": {
-      "p50_us": 42.3,
-      "p90_us": 67.8,
-      "p95_us": 89.1,
-      "p99_us": 134.5,
-      "p999_us": 312.7,
-      "max_us": 1023.4
+      "p50_us": 5.0,
+      "p90_us": 43.0,
+      "p95_us": 43.0,
+      "p99_us": 43.0,
+      "p999_us": 43.0,
+      "max_us": 43.0
     },
     "per_component": [
-      { "component": "csv-source", "p50_us": 15.2, "p99_us": 45.6 },
-      { "component": "tokenizer", "p50_us": 18.4, "p99_us": 52.1 },
-      { "component": "json-sink", "p50_us": 8.7, "p99_us": 36.8 }
+      {
+        "component": "hello-sink",
+        "p50_us": 5.0,
+        "p99_us": 42.417
+      },
+      {
+        "component": "hello-source",
+        "p50_us": 2.5,
+        "p99_us": 76.166
+      }
     ],
     "resources": {
-      "buffer_allocs": 125000,
-      "pool_reuse_pct": 87.3,
-      "total_copies": 375000,
-      "peak_memory_bytes": 8598323
+      "buffer_allocs": 5,
+      "pool_reuse_pct": 100.0,
+      "total_copies": 10
     },
     "scheduling": {
-      "total_wakeups": 250000,
-      "backpressure_events": 42,
-      "queue_peak": 48,
-      "queue_capacity": 64
+      "backpressure_events": 0,
+      "queues": [
+        {
+          "from": "hello-source",
+          "to": "hello-sink",
+          "peak": 1,
+          "capacity": 64,
+          "backpressure_events": 0
+        }
+      ]
     },
-    "saved_to": ".torvyn/bench/2024-01-15T10-30-00.json"
-  }
+    "completion_note": "Flow \"main\" completed during warmup, after 151µs. It has a finite source, so there was no sustained load to measure; the report covers the whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose source does not terminate.",
+    "saved_to": "./.torvyn/bench/2026-12-15T12-55-56.json"
+  },
+  "warnings": [
+    "Flow \"main\" completed during warmup, after 151µs. It has a finite source, so there was no sustained load to measure; the report covers the whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose source does not terminate."
+  ]
 }
 ```
 

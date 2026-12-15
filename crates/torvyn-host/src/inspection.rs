@@ -171,6 +171,7 @@ mod tests {
                     name: "alpha".into(),
                     state: FlowState::Running,
                     stages: Vec::new(),
+                    streams: Vec::new(),
                 },
             );
             guard.insert(
@@ -180,6 +181,7 @@ mod tests {
                     name: "beta".into(),
                     state: FlowState::Completed,
                     stages: Vec::new(),
+                    streams: Vec::new(),
                 },
             );
         }
@@ -200,6 +202,7 @@ mod tests {
                     name: "target".into(),
                     state: FlowState::Running,
                     stages: Vec::new(),
+                    streams: Vec::new(),
                 },
             );
         }
@@ -239,6 +242,7 @@ mod tests {
             name: "test-flow".into(),
             state: FlowState::Draining,
             stages: Vec::new(),
+            streams: Vec::new(),
         };
         let summary = FlowSummary::from(&record);
         assert_eq!(summary.flow_id, FlowId::new(7));

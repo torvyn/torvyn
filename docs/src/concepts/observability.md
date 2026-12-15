@@ -166,13 +166,13 @@ graph TD
 `torvyn bench` is a first-class tool for performance analysis. It runs a pipeline under sustained load and produces a structured report covering throughput, latency distribution, per-component breakdown, resource utilization, and scheduling behavior.
 
 A benchmark report includes:
-- Throughput in elements per second and bytes per second.
-- Latency percentiles (p50, p90, p95, p99, p999, max).
-- Per-component latency breakdown (which stage is slowest).
-- Queue occupancy statistics (mean depth, peak depth, backpressure events).
-- Buffer allocation and reuse statistics (allocations, pool hits, fallback allocations, copy counts and breakdown by reason).
-- Scheduling statistics (wakeup counts per component, idle time).
-- Memory usage (peak and mean across all components).
+- Throughput: elements the sources produced per second, deliveries to sinks per second, and bytes copied per second.
+- End-to-end latency percentiles (p50, p90, p95, p99, p999, max), from an element's entry at its source to its consumption at a sink.
+- Per-component processing time (p50 and p99), showing which stage is slowest.
+- Buffer allocations, the share of them a pool served, and copy counts.
+- Backpressure events, and each stream's peak queue depth against its capacity.
+
+Every figure covers the measurement window that follows the warmup, except the queue peaks: a high-water mark cannot be split at the end of the warmup, so they cover the whole run. The report contains only what the runtime measures — there is no memory or scheduler-wakeup figure.
 
 Benchmark reports are written to `.torvyn/bench/<timestamp>.json`. Comparing two runs is left to you: `--compare` and `--baseline` are **not implemented** and the command refuses them rather than reporting a comparison it did not make.
 
@@ -191,6 +191,6 @@ This repository gates its own benchmarks with `cargo run -p torvyn-benchmarks --
 A benchmark report is most useful when you know what to look for:
 
 - **If p99 latency is much higher than p50:** Look for occasional backpressure events or garbage collection in component code. The per-component breakdown will show which stage introduces the tail.
-- **If throughput is lower than expected:** Check queue peak depth. If queues are consistently full, the bottleneck is downstream. If queues are rarely full but throughput is low, the bottleneck is the source or the scheduler yield frequency.
-- **If copy count is high:** Check the copy reason breakdown. `MetadataMarshal` copies are unavoidable but tiny. If `PayloadRead` or `PayloadWrite` counts seem excessive, investigate whether any component is reading payload unnecessarily (a filter that reads the full payload when metadata-only filtering would suffice).
-- **If pool fallback allocations are high:** The buffer pool is undersized for the workload. Increase pool sizes for the tier(s) showing high fallback rates.
+- **If throughput is lower than expected:** Check each queue's peak depth against its capacity. A queue that filled up has its bottleneck downstream. If the queues stayed shallow but throughput is low, the bottleneck is the source or the scheduler yield frequency.
+- **If copy count is high:** Compare it with the copies the components' payload reads and writes account for, and investigate whether any component is reading payload unnecessarily (a filter that reads the full payload when metadata-only filtering would suffice).
+- **If the pool reuse rate is low:** Allocations are falling back to the system allocator because the pool for their size was empty. The buffer pool is undersized for the workload; increase its sizes.

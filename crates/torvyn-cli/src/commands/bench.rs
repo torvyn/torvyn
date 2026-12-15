@@ -6,12 +6,20 @@
 //!
 //! A benchmark assumes an unbounded source. A *finite* flow — the shape every
 //! example and the scaffolded project ships — completes in milliseconds, long
-//! before the default five-second warmup ends, so the measurement window that
+//! before the default two-second warmup ends, so the measurement window that
 //! followed observed a flow that had already stopped. The report was a page of
 //! zeros: no elements, no copies, no latency, presented as a successful
 //! benchmark. Both phases now watch the flow's state, end as soon as it
 //! reaches a terminal state, and report what the run actually did over the
 //! time it actually ran.
+//!
+//! Every figure in the report is one the runtime measured, over the window
+//! the report names. The report used to mix in figures nothing measured —
+//! buffer allocations, pool reuse, peak memory and scheduler wakeups, all
+//! printed as zero, and a queue capacity of 64 whatever the manifest set — and
+//! figures measured wrongly: elements per second counted component
+//! invocations, three per element in a three-stage pipeline, and latency
+//! percentiles included the warmup the counters excluded.
 
 use crate::cli::{BenchArgs, ReportFormat};
 use crate::commands::run::parse_duration;
@@ -22,10 +30,9 @@ use crate::output::{CommandResult, HumanRenderable, OutputContext};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::Instant;
+use torvyn_host::{FlowStage, FlowStream};
 use torvyn_observability::FlowMetricsSnapshot;
-
-/// Default stream queue capacity (the runtime's `StreamConfig` default).
-const DEFAULT_QUEUE_CAPACITY: u64 = 64;
+use torvyn_resources::PoolTier;
 
 /// Complete benchmark report.
 #[derive(Debug, Serialize)]
@@ -54,16 +61,27 @@ pub struct BenchReport {
     pub saved_to: Option<PathBuf>,
 }
 
-/// Throughput metrics.
+/// Throughput over the measurement window.
 #[derive(Debug, Serialize)]
 pub struct ThroughputReport {
-    /// Elements processed per second.
+    /// Elements the flow's sources produced, per second.
     pub elements_per_sec: f64,
-    /// Bytes processed per second.
-    pub bytes_per_sec: f64,
+    /// Elements the flow's sinks consumed, per second: one per element per
+    /// sink, so a fan-out to two sinks delivers twice the elements it takes
+    /// in.
+    pub deliveries_per_sec: f64,
+    /// Bytes copied across component boundaries, per second.
+    pub copied_bytes_per_sec: f64,
 }
 
-/// Latency percentile metrics.
+/// End-to-end latency over the measurement window, from an element's entry
+/// at its source to its consumption at a sink.
+///
+/// Computed from the latencies recorded in the window alone, so warmup does
+/// not reach them. The figures are estimates from a fixed-bucket histogram,
+/// bounded by the latencies actually observed; `max_us` is exact whenever the
+/// window holds the run's largest latency, and otherwise the upper edge of the
+/// highest bucket the window reached.
 #[derive(Debug, Serialize)]
 pub struct LatencyReport {
     /// 50th percentile latency in microseconds.
@@ -80,10 +98,11 @@ pub struct LatencyReport {
     pub max_us: f64,
 }
 
-/// Per-component latency in a benchmark.
+/// One component's processing time per invocation over the measurement
+/// window.
 #[derive(Debug, Serialize)]
 pub struct ComponentBenchRow {
-    /// Component name.
+    /// The node name the manifest gives the component.
     pub component: String,
     /// 50th percentile latency in microseconds.
     pub p50_us: f64,
@@ -91,43 +110,55 @@ pub struct ComponentBenchRow {
     pub p99_us: f64,
 }
 
-/// Resource usage metrics.
+/// Resource use over the measurement window.
 #[derive(Debug, Serialize)]
 pub struct ResourceReport {
-    /// Total buffer allocations.
+    /// Buffers allocated: those a pool served plus those the system allocator
+    /// supplied because the pool for their size was empty. Counted across the
+    /// host, which runs only the benchmarked flow.
     pub buffer_allocs: u64,
-    /// Buffer pool reuse percentage.
-    pub pool_reuse_pct: f64,
+    /// Percentage of those allocations a pool served, reusing a buffer rather
+    /// than allocating one. `None` when nothing was allocated.
+    pub pool_reuse_pct: Option<f64>,
     /// Total buffer copies.
     pub total_copies: u64,
-    /// Peak memory usage in bytes.
-    pub peak_memory_bytes: u64,
 }
 
 /// Scheduling metrics.
 #[derive(Debug, Serialize)]
 pub struct SchedulingReport {
-    /// Total scheduler wakeups.
-    pub total_wakeups: u64,
-    /// Number of backpressure events.
+    /// Times backpressure activated, on any stream, in the window.
     pub backpressure_events: u64,
-    /// Peak queue depth observed.
-    pub queue_peak: u64,
-    /// Configured queue capacity.
-    pub queue_capacity: u64,
+    /// Each stream connection's queue, in topology edge order.
+    pub queues: Vec<QueueBenchRow>,
+}
+
+/// One stream connection's queue.
+#[derive(Debug, Serialize)]
+pub struct QueueBenchRow {
+    /// The producing node.
+    pub from: String,
+    /// The consuming node.
+    pub to: String,
+    /// The deepest the queue got. A high-water mark cannot be windowed, so
+    /// this covers the whole run, warmup included.
+    pub peak: u64,
+    /// How many elements the queue holds. `None` if the host has no record
+    /// of the stream.
+    pub capacity: Option<u64>,
+    /// Times backpressure activated on this stream in the window.
+    pub backpressure_events: u64,
 }
 
 impl HumanRenderable for BenchReport {
     fn render_human(&self, ctx: &OutputContext) {
-        if let Some(note) = &self.completion_note {
-            terminal::print_warning(ctx, note);
-        }
-
+        // `completion_note` is not printed here: it is also one of the
+        // command's warnings, which are printed after the report.
         terminal::print_header(ctx, "Throughput");
         terminal::print_kv(
             ctx,
             "Measured over",
-            &format!("{:.3}s", self.measurement_secs),
+            &terminal::format_duration(self.measurement_secs),
         );
         terminal::print_kv(
             ctx,
@@ -136,8 +167,13 @@ impl HumanRenderable for BenchReport {
         );
         terminal::print_kv(
             ctx,
-            "Bytes/s",
-            &terminal::format_bytes(self.throughput.bytes_per_sec as u64),
+            "Delivered/s",
+            &format!("{:.0}", self.throughput.deliveries_per_sec),
+        );
+        terminal::print_kv(
+            ctx,
+            "Copied/s",
+            &terminal::format_bytes(self.throughput.copied_bytes_per_sec as u64),
         );
 
         terminal::print_header(ctx, "Latency (µs)");
@@ -164,38 +200,34 @@ impl HumanRenderable for BenchReport {
         terminal::print_kv(
             ctx,
             "Pool reuse rate",
-            &format!("{:.1}%", self.resources.pool_reuse_pct),
+            &self.resources.pool_reuse_pct.map_or_else(
+                || "n/a (no buffers allocated)".to_owned(),
+                |pct| format!("{pct:.1}%"),
+            ),
         );
         terminal::print_kv(
             ctx,
             "Total copies",
             &format!("{}", self.resources.total_copies),
         );
-        terminal::print_kv(
-            ctx,
-            "Peak memory",
-            &terminal::format_bytes(self.resources.peak_memory_bytes),
-        );
 
         terminal::print_header(ctx, "Scheduling");
-        terminal::print_kv(
-            ctx,
-            "Total wakeups",
-            &format!("{}", self.scheduling.total_wakeups),
-        );
         terminal::print_kv(
             ctx,
             "Backpressure events",
             &format!("{}", self.scheduling.backpressure_events),
         );
-        terminal::print_kv(
-            ctx,
-            "Queue peak",
-            &format!(
-                "{} / {}",
-                self.scheduling.queue_peak, self.scheduling.queue_capacity
-            ),
-        );
+
+        if !self.scheduling.queues.is_empty() {
+            terminal::print_header(ctx, "Queue Peaks (whole run)");
+            for queue in &self.scheduling.queues {
+                let depth = queue.capacity.map_or_else(
+                    || format!("{} / unknown capacity", queue.peak),
+                    |capacity| format!("{} / {capacity}", queue.peak),
+                );
+                terminal::print_kv(ctx, &format!("{} → {}", queue.from, queue.to), &depth);
+            }
+        }
 
         if let Some(path) = &self.saved_to {
             eprintln!();
@@ -302,6 +334,7 @@ pub async fn execute(
     // The flow's counters at t=0, so a flow that finishes during warmup can
     // still be reported over its whole life rather than over an empty window.
     let baseline_snapshot = host.observability().snapshot(flow_id);
+    let baseline_pools = PoolReading::of(&host);
 
     // Warmup phase — let the pipeline reach steady state, then snapshot so the
     // measurement excludes warmup. Ends early if the flow finishes: there is
@@ -311,6 +344,7 @@ pub async fn execute(
     let finished_in_warmup = await_phase(&host, flow_id, warmup_dur).await;
     let warmup_elapsed = warmup_start.elapsed();
     let warmup_snapshot = host.observability().snapshot(flow_id);
+    let warmup_pools = PoolReading::of(&host);
 
     // Measurement phase — skipped entirely when the flow has already finished.
     let bench_start = Instant::now();
@@ -321,12 +355,21 @@ pub async fn execute(
     };
     let bench_elapsed = bench_start.elapsed();
     let end_snapshot = host.observability().snapshot(flow_id);
+    let end_pools = PoolReading::of(&host);
 
     // How the flow ended, read before shutdown. A flow that died partway
     // through still produces numbers, and they describe the time before it
     // died rather than the pipeline's performance.
     let outcome = host.flow_outcome(flow_id).await.ok();
-    let stages = super::run::flow_stages(&host, flow_id).await;
+    // The flow's shape, to label components and queues by the names the
+    // manifest gives them.
+    let (stages, streams) = host
+        .list_flows()
+        .await
+        .into_iter()
+        .find(|record| record.flow_id == flow_id)
+        .map(|record| (record.stages, record.streams))
+        .unwrap_or_default();
 
     // Shutdown.
     host.shutdown().await.ok();
@@ -334,47 +377,63 @@ pub async fn execute(
     // A flow that ended during warmup was never measured under load. Report its
     // whole run instead — the counters from flow start to completion, over the
     // time it actually ran — rather than the empty window that followed it.
-    let (window_start, reported_warmup_secs, window_secs, completion_note) = if finished_in_warmup {
-        (
-            baseline_snapshot,
-            // No warmup was excluded — the reported window is the whole run.
-            0.0,
-            warmup_elapsed.as_secs_f64(),
-            Some(format!(
-                "Flow \"{flow_name}\" completed during warmup, after {:.3}s. It has a finite \
-                 source, so there was no sustained load to measure; the figures below cover the \
-                 whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose \
-                 source does not terminate.",
-                warmup_elapsed.as_secs_f64()
-            )),
-        )
-    } else {
-        let note = finished_in_measurement.then(|| {
-            format!(
-                "Flow \"{flow_name}\" completed after {:.3}s of the {:.0}s measurement window. \
-                 The window was truncated at that point, so throughput reflects the time the \
-                 flow was running rather than the full requested duration.",
-                bench_elapsed.as_secs_f64(),
-                bench_dur.as_secs_f64()
+    // How long it ran is the runtime's measurement when there is one: the
+    // warmup's clock also counts the polling interval in which the end was
+    // noticed, which for a flow this short is a large part of the total.
+    let (window_start, window_pools, reported_warmup_secs, window_secs, completion_note) =
+        if finished_in_warmup {
+            let whole_run = outcome
+                .as_ref()
+                .and_then(|outcome| outcome.duration)
+                .unwrap_or(warmup_elapsed)
+                .as_secs_f64();
+            (
+                baseline_snapshot,
+                baseline_pools,
+                // No warmup was excluded — the reported window is the whole run.
+                0.0,
+                whole_run,
+                Some(format!(
+                    "Flow \"{flow_name}\" completed during warmup, after {}. It has a finite \
+                     source, so there was no sustained load to measure; the report covers the \
+                     whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose \
+                     source does not terminate.",
+                    terminal::format_duration(whole_run)
+                )),
             )
-        });
-        (
-            warmup_snapshot,
-            warmup_elapsed.as_secs_f64(),
-            bench_elapsed.as_secs_f64(),
-            note,
-        )
-    };
+        } else {
+            let note = finished_in_measurement.then(|| {
+                format!(
+                    "Flow \"{flow_name}\" completed after {} of the {:.0}s measurement \
+                     window. The window was truncated at that point, so throughput reflects the \
+                     time the flow was running rather than the full requested duration.",
+                    terminal::format_duration(bench_elapsed.as_secs_f64()),
+                    bench_dur.as_secs_f64()
+                )
+            });
+            (
+                warmup_snapshot,
+                warmup_pools,
+                warmup_elapsed.as_secs_f64(),
+                bench_elapsed.as_secs_f64(),
+                note,
+            )
+        };
 
-    // Build the report from the metrics recorded over the measured window.
-    // Counters (elements, copies, bytes) are a delta; latency percentiles and
-    // peaks come from the end snapshot.
+    // Build the report from what was recorded over the measured window:
+    // counters, latency distributions and buffer allocations alike are the
+    // difference between the window's two ends.
     let mut report = match (window_start, end_snapshot) {
         (Some(start_snap), Some(end_snap)) => build_bench_report(
             flow_name.clone(),
             reported_warmup_secs,
             window_secs,
-            &torvyn_observability::metrics::delta(&start_snap, &end_snap),
+            &Measurement {
+                metrics: &torvyn_observability::metrics::delta(&start_snap, &end_snap),
+                allocations: end_pools.since(&window_pools),
+                stages: &stages,
+                streams: &streams,
+            },
         ),
         _ => empty_bench_report(flow_name.clone(), reported_warmup_secs, window_secs),
     };
@@ -453,21 +512,91 @@ async fn await_phase(
     }
 }
 
-/// Assemble a benchmark report from the metrics recorded over the measurement
-/// window.
+/// What a benchmark measured over its window, with the flow's shape to label
+/// it by.
+struct Measurement<'a> {
+    /// The flow's metrics over the window: the delta between the snapshots
+    /// at its two ends.
+    metrics: &'a FlowMetricsSnapshot,
+    /// Buffer allocations over the window.
+    allocations: BufferAllocations,
+    /// The flow's stages, to name its components.
+    stages: &'a [FlowStage],
+    /// The flow's stream connections, to name its queues and give their
+    /// capacities.
+    streams: &'a [FlowStream],
+}
+
+/// The host's buffer-pool allocation counters at one instant, per tier:
+/// allocations a pool served, and allocations that fell back to the system
+/// allocator because the pool was empty.
 ///
-/// `measured` is the delta between the post-warmup and end snapshots: counters
-/// (elements, copies, bytes) are windowed to exclude warmup, while latency
-/// percentiles, per-component stats, and stream peaks are carried from the end
-/// snapshot.
+/// The counters are host-wide, which is what a benchmark wants: its host runs
+/// only the benchmarked flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PoolReading([(u32, u32); PoolTier::ALL.len()]);
+
+impl PoolReading {
+    /// Read every tier's counters. COLD PATH.
+    fn of(host: &torvyn_host::TorvynHost) -> Self {
+        let resources = host.engine().resource_manager();
+        Self(PoolTier::ALL.map(|tier| {
+            let metrics = resources.pool_metrics(tier);
+            (metrics.alloc_count, metrics.fallback_count)
+        }))
+    }
+
+    /// The allocations made between `earlier` and this reading.
+    ///
+    /// The counters are 32-bit and wrap, so each tier's difference is taken
+    /// modulo 2^32: exact unless a single tier wraps twice within the window,
+    /// four billion allocations into it.
+    fn since(&self, earlier: &Self) -> BufferAllocations {
+        self.0
+            .iter()
+            .zip(&earlier.0)
+            .fold(BufferAllocations::default(), |total, (now, then)| {
+                BufferAllocations {
+                    pooled: total.pooled + u64::from(now.0.wrapping_sub(then.0)),
+                    fallback: total.fallback + u64::from(now.1.wrapping_sub(then.1)),
+                }
+            })
+    }
+}
+
+/// Buffer allocations over a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BufferAllocations {
+    /// Allocations a pool served by handing out a buffer it held.
+    pooled: u64,
+    /// Allocations the system allocator served because the pool was empty.
+    fallback: u64,
+}
+
+impl BufferAllocations {
+    /// Every allocation, however it was served.
+    fn total(self) -> u64 {
+        self.pooled + self.fallback
+    }
+
+    /// The percentage a pool served, or `None` when there were none to serve.
+    fn pool_reuse_pct(self) -> Option<f64> {
+        let total = self.total();
+        (total > 0).then(|| self.pooled as f64 / total as f64 * 100.0)
+    }
+}
+
+/// Assemble a benchmark report from what was recorded over the measurement
+/// window.
 ///
 /// COLD PATH — called once when a benchmark finishes.
 fn build_bench_report(
     flow_name: String,
     warmup_secs: f64,
     measurement_secs: f64,
-    measured: &FlowMetricsSnapshot,
+    measured: &Measurement<'_>,
 ) -> BenchReport {
+    let metrics = measured.metrics;
     let per_sec = |n: u64| {
         if measurement_secs > 0.0 {
             n as f64 / measurement_secs
@@ -477,69 +606,79 @@ fn build_bench_report(
     };
     let ns_to_us = |ns: u64| ns as f64 / 1_000.0;
 
-    let per_component = measured
+    let per_component = metrics
         .components
         .iter()
         .map(|c| ComponentBenchRow {
-            component: format!("component {}", c.component_id.as_u64()),
+            component: measured
+                .stages
+                .iter()
+                .find(|stage| stage.component_id == c.component_id)
+                .map_or_else(
+                    || format!("component {}", c.component_id.as_u64()),
+                    |stage| stage.name.clone(),
+                ),
             p50_us: ns_to_us(c.processing_time_p50_ns),
             p99_us: ns_to_us(c.processing_time_p99_ns),
         })
         .collect();
 
-    let peak_memory_bytes = measured
-        .components
-        .iter()
-        .map(|c| c.memory_peak)
-        .max()
-        .unwrap_or(0);
-    let backpressure_events: u64 = measured.streams.iter().map(|s| s.backpressure_events).sum();
-    let queue_peak = measured
+    let queues = metrics
         .streams
         .iter()
-        .map(|s| s.queue_depth_peak)
-        .max()
-        .unwrap_or(0);
+        .map(|s| {
+            let stream = measured
+                .streams
+                .iter()
+                .find(|stream| stream.stream_id == s.stream_id);
+            let (from, to) = stream.map_or_else(
+                || (format!("stream {}", s.stream_id.as_u64()), "?".to_owned()),
+                |stream| (stream.from.clone(), stream.to.clone()),
+            );
+            QueueBenchRow {
+                from,
+                to,
+                peak: s.queue_depth_peak,
+                capacity: stream.map(|stream| stream.capacity as u64),
+                backpressure_events: s.backpressure_events,
+            }
+        })
+        .collect();
 
     BenchReport {
         flow_name,
         warmup_secs,
         measurement_secs,
         throughput: ThroughputReport {
-            elements_per_sec: per_sec(measured.elements_total),
-            bytes_per_sec: per_sec(measured.copy_bytes_total),
+            elements_per_sec: per_sec(metrics.elements_total),
+            deliveries_per_sec: per_sec(metrics.elements_delivered),
+            copied_bytes_per_sec: per_sec(metrics.copy_bytes_total),
         },
         latency: LatencyReport {
-            p50_us: ns_to_us(measured.latency_p50_ns),
-            p90_us: ns_to_us(measured.latency_p90_ns),
-            p95_us: ns_to_us(measured.latency_p95_ns),
-            p99_us: ns_to_us(measured.latency_p99_ns),
-            p999_us: ns_to_us(measured.latency_p999_ns),
-            max_us: ns_to_us(measured.latency_max_ns),
+            p50_us: ns_to_us(metrics.latency_p50_ns),
+            p90_us: ns_to_us(metrics.latency_p90_ns),
+            p95_us: ns_to_us(metrics.latency_p95_ns),
+            p99_us: ns_to_us(metrics.latency_p99_ns),
+            p999_us: ns_to_us(metrics.latency_p999_ns),
+            max_us: ns_to_us(metrics.latency_max_ns),
         },
         per_component,
         resources: ResourceReport {
-            // Buffer-pool allocation and reuse counters are not yet surfaced by
-            // the resource manager; reported as 0 until that inspection lands.
-            buffer_allocs: 0,
-            pool_reuse_pct: 0.0,
-            total_copies: measured.copies_total,
-            peak_memory_bytes,
+            buffer_allocs: measured.allocations.total(),
+            pool_reuse_pct: measured.allocations.pool_reuse_pct(),
+            total_copies: metrics.copies_total,
         },
         scheduling: SchedulingReport {
-            // Scheduler wakeup counts are not yet surfaced by the reactor.
-            total_wakeups: 0,
-            backpressure_events,
-            queue_peak,
-            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            backpressure_events: metrics.streams.iter().map(|s| s.backpressure_events).sum(),
+            queues,
         },
         completion_note: None,
         saved_to: None,
     }
 }
 
-/// A zero-valued report, used only when no metrics snapshot is available (for
-/// example if the flow failed to register). COLD PATH.
+/// A report with nothing in it, used only when no metrics snapshot is
+/// available (for example if the flow failed to register). COLD PATH.
 fn empty_bench_report(flow_name: String, warmup_secs: f64, measurement_secs: f64) -> BenchReport {
     BenchReport {
         flow_name,
@@ -547,7 +686,8 @@ fn empty_bench_report(flow_name: String, warmup_secs: f64, measurement_secs: f64
         measurement_secs,
         throughput: ThroughputReport {
             elements_per_sec: 0.0,
-            bytes_per_sec: 0.0,
+            deliveries_per_sec: 0.0,
+            copied_bytes_per_sec: 0.0,
         },
         latency: LatencyReport {
             p50_us: 0.0,
@@ -560,15 +700,12 @@ fn empty_bench_report(flow_name: String, warmup_secs: f64, measurement_secs: f64
         per_component: vec![],
         resources: ResourceReport {
             buffer_allocs: 0,
-            pool_reuse_pct: 0.0,
+            pool_reuse_pct: None,
             total_copies: 0,
-            peak_memory_bytes: 0,
         },
         scheduling: SchedulingReport {
-            total_wakeups: 0,
             backpressure_events: 0,
-            queue_peak: 0,
-            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            queues: vec![],
         },
         completion_note: None,
         saved_to: None,
@@ -647,12 +784,12 @@ fn unsupported_option(args: &BenchArgs) -> Option<CliError> {
 mod tests {
     use super::*;
     use torvyn_observability::metrics::{ComponentMetricsSnapshot, StreamMetricsSnapshot};
-    use torvyn_types::{ComponentId, FlowId, StreamId};
+    use torvyn_types::{ComponentId, ComponentRole, FlowId, StreamId};
 
     /// A `measured` snapshot (a delta) with distinctive values in every field
     /// the report maps.
-    fn sample_measured() -> FlowMetricsSnapshot {
-        let component = |id: u64, p50: u64, p99: u64, mem_peak: u64| ComponentMetricsSnapshot {
+    fn sample_metrics() -> FlowMetricsSnapshot {
+        let component = |id: u64, p50: u64, p99: u64| ComponentMetricsSnapshot {
             component_id: ComponentId::new(id),
             invocations: 10,
             errors: 0,
@@ -662,7 +799,8 @@ mod tests {
             processing_time_mean_ns: p50 as f64,
             fuel_consumed: 0,
             memory_current: 0,
-            memory_peak: mem_peak,
+            memory_peak: 0,
+            processing_time_histogram: Default::default(),
         };
         let stream = |id: u64, bp: u64, peak: u64| StreamMetricsSnapshot {
             stream_id: StreamId::new(id),
@@ -675,6 +813,7 @@ mod tests {
         FlowMetricsSnapshot {
             flow_id: FlowId::new(1),
             elements_total: 200,
+            elements_delivered: 400,
             errors_total: 0,
             copies_total: 800,
             copy_bytes_total: 1_600,
@@ -686,22 +825,74 @@ mod tests {
             latency_min_ns: 500,
             latency_max_ns: 6_000,
             latency_mean_ns: 1_500.0,
-            components: vec![
-                component(1, 500, 1_500, 1_000),
-                component(2, 700, 1_700, 2_000),
-            ],
+            components: vec![component(1, 500, 1_500), component(2, 700, 1_700)],
             streams: vec![stream(0, 3, 10), stream(1, 2, 20)],
+            latency_histogram: Default::default(),
         }
+    }
+
+    fn sample_stages() -> Vec<FlowStage> {
+        vec![
+            FlowStage {
+                component_id: ComponentId::new(1),
+                name: "source".into(),
+                role: ComponentRole::Source,
+            },
+            FlowStage {
+                component_id: ComponentId::new(2),
+                name: "sink".into(),
+                role: ComponentRole::Sink,
+            },
+        ]
+    }
+
+    fn sample_streams() -> Vec<FlowStream> {
+        vec![
+            FlowStream {
+                stream_id: StreamId::new(0),
+                from: "source".into(),
+                to: "sink".into(),
+                capacity: 64,
+            },
+            FlowStream {
+                stream_id: StreamId::new(1),
+                from: "source".into(),
+                to: "audit".into(),
+                capacity: 8,
+            },
+        ]
+    }
+
+    fn report_over(seconds: f64, allocations: BufferAllocations) -> BenchReport {
+        build_bench_report(
+            "bench-flow".into(),
+            2.0,
+            seconds,
+            &Measurement {
+                metrics: &sample_metrics(),
+                allocations,
+                stages: &sample_stages(),
+                streams: &sample_streams(),
+            },
+        )
     }
 
     #[test]
     fn test_build_bench_report_maps_all_metrics() {
-        let measured = sample_measured();
-        let report = build_bench_report("bench-flow".into(), 2.0, 2.0, &measured);
+        let report = report_over(
+            2.0,
+            BufferAllocations {
+                pooled: 90,
+                fallback: 10,
+            },
+        );
 
-        // Throughput: counters over a 2s window.
+        // Throughput: counters over a 2s window. Elements are counted at
+        // entry; deliveries are twice that here, as under a fan-out to two
+        // sinks.
         assert_eq!(report.throughput.elements_per_sec, 100.0); // 200 / 2s
-        assert_eq!(report.throughput.bytes_per_sec, 800.0); // 1600 / 2s
+        assert_eq!(report.throughput.deliveries_per_sec, 200.0); // 400 / 2s
+        assert_eq!(report.throughput.copied_bytes_per_sec, 800.0); // 1600 / 2s
 
         // Flow-level latency: ns -> µs.
         assert_eq!(report.latency.p50_us, 1.0);
@@ -711,34 +902,95 @@ mod tests {
         assert_eq!(report.latency.p999_us, 5.0);
         assert_eq!(report.latency.max_us, 6.0);
 
-        // Per-component rows, in order, with processing-time percentiles.
+        // Per-component rows, in order, under the manifest's node names.
         assert_eq!(report.per_component.len(), 2);
-        assert_eq!(report.per_component[0].component, "component 1");
+        assert_eq!(report.per_component[0].component, "source");
         assert_eq!(report.per_component[0].p50_us, 0.5);
         assert_eq!(report.per_component[0].p99_us, 1.5);
-        assert_eq!(report.per_component[1].component, "component 2");
+        assert_eq!(report.per_component[1].component, "sink");
 
-        // Resources: copies over the window; peak memory is the max across stages.
+        // Resources: real allocation counts over the window.
+        assert_eq!(report.resources.buffer_allocs, 100);
+        assert_eq!(report.resources.pool_reuse_pct, Some(90.0));
         assert_eq!(report.resources.total_copies, 800);
-        assert_eq!(report.resources.peak_memory_bytes, 2_000);
-        // Genuinely-untracked fields stay zero (never fabricated).
-        assert_eq!(report.resources.buffer_allocs, 0);
-        assert_eq!(report.resources.pool_reuse_pct, 0.0);
 
-        // Scheduling: backpressure summed, queue peak maxed.
+        // Scheduling: backpressure summed; each queue named, with its own
+        // capacity rather than a constant.
         assert_eq!(report.scheduling.backpressure_events, 5); // 3 + 2
-        assert_eq!(report.scheduling.queue_peak, 20); // max(10, 20)
-        assert_eq!(report.scheduling.queue_capacity, DEFAULT_QUEUE_CAPACITY);
-        assert_eq!(report.scheduling.total_wakeups, 0);
+        let queues: Vec<(&str, &str, u64, Option<u64>, u64)> = report
+            .scheduling
+            .queues
+            .iter()
+            .map(|q| {
+                (
+                    q.from.as_str(),
+                    q.to.as_str(),
+                    q.peak,
+                    q.capacity,
+                    q.backpressure_events,
+                )
+            })
+            .collect();
+        assert_eq!(
+            queues,
+            [
+                ("source", "sink", 10, Some(64), 3),
+                ("source", "audit", 20, Some(8), 2),
+            ]
+        );
+    }
+
+    /// The report carries only what was measured. Peak memory and scheduler
+    /// wakeups were printed as zero for every benchmark; nothing measures
+    /// them.
+    #[test]
+    fn test_bench_report_json_has_no_unmeasured_fields() {
+        let report = report_over(1.0, BufferAllocations::default());
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(
+            json["resources"].get("peak_memory_bytes").is_none(),
+            "{json}"
+        );
+        assert!(json["scheduling"].get("total_wakeups").is_none(), "{json}");
+        assert!(json["throughput"].get("bytes_per_sec").is_none(), "{json}");
+        assert_eq!(json["throughput"]["copied_bytes_per_sec"], 1_600.0);
+    }
+
+    #[test]
+    fn test_pool_reuse_is_unreported_when_nothing_was_allocated() {
+        let report = report_over(1.0, BufferAllocations::default());
+        assert_eq!(report.resources.buffer_allocs, 0);
+        assert_eq!(report.resources.pool_reuse_pct, None);
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["resources"]["pool_reuse_pct"].is_null());
+    }
+
+    #[test]
+    fn test_unknown_components_and_streams_are_labelled_by_id() {
+        let report = build_bench_report(
+            "f".into(),
+            0.0,
+            1.0,
+            &Measurement {
+                metrics: &sample_metrics(),
+                allocations: BufferAllocations::default(),
+                stages: &[],
+                streams: &[],
+            },
+        );
+        assert_eq!(report.per_component[0].component, "component 1");
+        assert_eq!(report.scheduling.queues[1].from, "stream 1");
+        // Without a record of the stream its capacity is unknown, not 64.
+        assert_eq!(report.scheduling.queues[1].capacity, None);
     }
 
     #[test]
     fn test_build_bench_report_zero_duration_is_safe() {
-        let measured = sample_measured();
-        let report = build_bench_report("bench-flow".into(), 0.0, 0.0, &measured);
+        let report = report_over(0.0, BufferAllocations::default());
         // No division by zero — throughput collapses to 0.
         assert_eq!(report.throughput.elements_per_sec, 0.0);
-        assert_eq!(report.throughput.bytes_per_sec, 0.0);
+        assert_eq!(report.throughput.deliveries_per_sec, 0.0);
+        assert_eq!(report.throughput.copied_bytes_per_sec, 0.0);
         // Latency percentiles are still reported (they are not rate-based).
         assert_eq!(report.latency.p50_us, 1.0);
     }
@@ -750,6 +1002,56 @@ mod tests {
         assert_eq!(report.latency.p99_us, 0.0);
         assert!(report.per_component.is_empty());
         assert_eq!(report.resources.total_copies, 0);
-        assert_eq!(report.scheduling.queue_capacity, DEFAULT_QUEUE_CAPACITY);
+        assert_eq!(report.resources.pool_reuse_pct, None);
+        assert!(report.scheduling.queues.is_empty());
+    }
+
+    #[test]
+    fn test_buffer_allocations_reuse_percentage() {
+        let all_pooled = BufferAllocations {
+            pooled: 7,
+            fallback: 0,
+        };
+        assert_eq!(all_pooled.total(), 7);
+        assert_eq!(all_pooled.pool_reuse_pct(), Some(100.0));
+
+        let none_pooled = BufferAllocations {
+            pooled: 0,
+            fallback: 4,
+        };
+        assert_eq!(none_pooled.pool_reuse_pct(), Some(0.0));
+
+        let quarter = BufferAllocations {
+            pooled: 1,
+            fallback: 3,
+        };
+        assert_eq!(quarter.pool_reuse_pct(), Some(25.0));
+    }
+
+    #[test]
+    fn test_pool_reading_sums_every_tier_over_the_window() {
+        let start = PoolReading([(10, 0), (5, 1), (0, 0), (0, 2)]);
+        let end = PoolReading([(30, 0), (6, 4), (0, 0), (0, 9)]);
+        assert_eq!(
+            end.since(&start),
+            BufferAllocations {
+                pooled: 20 + 1,
+                fallback: 3 + 7,
+            }
+        );
+    }
+
+    #[test]
+    fn test_pool_reading_survives_a_counter_wrapping() {
+        // The resource manager's counters are `u32` and wrap.
+        let start = PoolReading([(u32::MAX - 1, 0), (0, 0), (0, 0), (0, u32::MAX)]);
+        let end = PoolReading([(3, 0), (0, 0), (0, 0), (0, 1)]);
+        assert_eq!(
+            end.since(&start),
+            BufferAllocations {
+                pooled: 5,
+                fallback: 2,
+            }
+        );
     }
 }

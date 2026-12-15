@@ -772,7 +772,7 @@ The constants backing these targets are defined in [crates/torvyn-types/src/cons
 |--------|-------------|----------------|
 | **Purpose** | Execute pipeline normally | Execute with full diagnostic tracing |
 | **Observability** | Production level (counters + histograms) | Diagnostic level (per-element spans) |
-| **Output** | Aggregate statistics (duration, throughput, errors, peak memory) | Per-element breakdown (per-component latency, buffer management, backpressure events) |
+| **Output** | Aggregate statistics (duration, elements produced and delivered, throughput, errors, flow state) | Per-element breakdown (per-component latency, buffer management, backpressure events) |
 | **Overhead** | Minimal (< 500 ns/element) | Higher (< 2 us/element) |
 | **When to use** | Normal execution, CI, production | Debugging bottlenecks, understanding data flow |
 | **Trace format** | N/A | `pretty` (tree), `json`, `otlp` |
@@ -819,11 +819,11 @@ The benchmark report includes:
 
 | Category | Metrics |
 |----------|---------|
-| **Throughput** | Elements/sec, bytes/sec |
-| **Latency** | p50, p90, p95, p99, p99.9, max |
-| **Per-component** | p50 and p99 latency per pipeline stage |
-| **Resources** | Buffer allocations, pool reuse %, total copies, peak memory |
-| **Scheduling** | Total wakeups, backpressure events, peak queue depth |
+| **Throughput** | Elements/sec produced, deliveries/sec to sinks, bytes copied/sec |
+| **Latency** | End-to-end p50, p90, p95, p99, p99.9, max |
+| **Per-component** | p50 and p99 processing time per pipeline stage |
+| **Resources** | Buffer allocations, share served by a pool, total copies |
+| **Scheduling** | Backpressure events, each queue's peak depth against its capacity |
 
 Reports can be exported in multiple formats:
 ```bash
@@ -1427,8 +1427,8 @@ A stale handle error (`ResourceError::StaleHandle`) means your component is usin
 
 1. **`torvyn run`** --- Aggregate statistics:
    ```bash
-   torvyn run --limit 1000
-   # Output: duration, elements processed, throughput, errors, peak memory
+   torvyn run
+   # Output: duration, elements produced and delivered, throughput, errors, flow state
    ```
 
 2. **`torvyn trace`** --- Per-element diagnostics:

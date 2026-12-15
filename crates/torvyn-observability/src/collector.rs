@@ -378,8 +378,9 @@ impl EventSink for ObservabilityCollector {
         if let Some(flow_metrics) = self.metrics.get_flow(flow_id) {
             let duration_ns = end_ns.saturating_sub(start_ns);
 
-            // Always at Production level: update counters and histogram.
-            flow_metrics.elements_total.increment(1);
+            // Always at Production level: update counters and histogram. An
+            // invocation is not an element — each element is invoked once per
+            // stage — so elements are counted at entry, not here.
             if let Some(comp) = flow_metrics.component(component_id) {
                 comp.invocations.increment(1);
                 comp.processing_time.record(duration_ns);
@@ -422,7 +423,7 @@ impl EventSink for ObservabilityCollector {
         stream_id: StreamId,
         activated: bool,
         _queue_depth: u32,
-        _timestamp_ns: u64,
+        timestamp_ns: u64,
     ) {
         let level = self.current_level();
         if !level.is_enabled() {
@@ -432,7 +433,9 @@ impl EventSink for ObservabilityCollector {
         if let Some(flow_metrics) = self.metrics.get_flow(flow_id) {
             if let Some(stream) = flow_metrics.stream(stream_id) {
                 if activated {
-                    stream.backpressure_events.increment(1);
+                    stream.backpressure_activated(timestamp_ns);
+                } else {
+                    stream.backpressure_deactivated(timestamp_ns);
                 }
             }
         }
@@ -457,6 +460,19 @@ impl EventSink for ObservabilityCollector {
         if let Some(flow_metrics) = self.metrics.get_flow(flow_id) {
             flow_metrics.copies_total.increment(1);
             flow_metrics.copy_bytes_total.increment(copy_bytes);
+        }
+    }
+
+    /// # HOT PATH
+    #[inline]
+    fn record_element_entered(&self, flow_id: FlowId) {
+        let level = self.current_level();
+        if !level.is_enabled() {
+            return;
+        }
+
+        if let Some(flow_metrics) = self.metrics.get_flow(flow_id) {
+            flow_metrics.elements_total.increment(1);
         }
     }
 
@@ -687,10 +703,11 @@ mod tests {
         config.export.interval = std::time::Duration::from_millis(20);
         let collector = ObservabilityCollector::new(config).unwrap();
 
-        // Register a flow and record an invocation through the collector.
+        // Register a flow and record an element through the collector.
         collector
             .register_flow(FlowId::new(1), &[ComponentId::new(1)], &[StreamId::new(0)])
             .unwrap();
+        collector.record_element_entered(FlowId::new(1));
         collector.record_invocation(
             FlowId::new(1),
             ComponentId::new(1),
@@ -707,6 +724,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(
             contents.contains("\"elements_total\":1"),
+            "the collector must export the flow's recorded metrics; got: {contents}",
+        );
+        assert!(
+            contents.contains("\"invocations\":1"),
             "the collector must export the flow's recorded metrics; got: {contents}",
         );
     }
@@ -755,6 +776,7 @@ mod tests {
             .unwrap();
 
         // Exercise EventSink methods.
+        collector.record_element_entered(FlowId::new(1));
         collector.record_invocation(
             FlowId::new(1),
             ComponentId::new(1),
@@ -765,6 +787,7 @@ mod tests {
 
         collector.record_element_transfer(FlowId::new(1), StreamId::new(1), 0, 5);
         collector.record_backpressure(FlowId::new(1), StreamId::new(1), true, 64, 3000);
+        collector.record_backpressure(FlowId::new(1), StreamId::new(1), false, 32, 7500);
         collector.record_copy(
             FlowId::new(1),
             ResourceId::new(0, 0),
@@ -773,12 +796,79 @@ mod tests {
             1024,
             CopyReason::CrossComponent,
         );
+        collector.record_flow_latency(FlowId::new(1), 4_000);
 
         // Verify metrics were updated.
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
         assert_eq!(snap.elements_total, 1);
+        assert_eq!(snap.elements_delivered, 1);
+        assert_eq!(snap.components[0].invocations, 1);
+        assert_eq!(snap.streams[0].elements, 1);
+        assert_eq!(snap.streams[0].backpressure_events, 1);
+        assert_eq!(snap.streams[0].backpressure_duration_ns, 4_500);
         assert_eq!(snap.copies_total, 1);
         assert_eq!(snap.copy_bytes_total, 1024);
+    }
+
+    #[test]
+    fn test_elements_are_counted_once_at_entry_not_once_per_invocation() {
+        // A three-stage pipeline moving N elements makes 3N invocations, plus
+        // one final source pull that reports exhaustion. Counting elements in
+        // `record_invocation` reported 3N + 1 of them, and tripled the
+        // throughput every `torvyn run` and `torvyn bench` printed.
+        const N: u64 = 1_000;
+        let collector = ObservabilityCollector::new_for_testing(test_config());
+        let (source, processor, sink) = (
+            ComponentId::new(1),
+            ComponentId::new(2),
+            ComponentId::new(3),
+        );
+        EventSink::on_flow_start(
+            &collector,
+            FlowId::new(1),
+            &[source, processor, sink],
+            &[StreamId::new(0), StreamId::new(1)],
+        );
+
+        for _ in 0..N {
+            for component in [source, processor, sink] {
+                collector.record_invocation(FlowId::new(1), component, 0, 10, InvocationStatus::Ok);
+            }
+            collector.record_element_entered(FlowId::new(1));
+            collector.record_flow_latency(FlowId::new(1), 2_000);
+        }
+        // The source's last pull returns nothing: an invocation, no element.
+        collector.record_invocation(FlowId::new(1), source, 0, 10, InvocationStatus::Ok);
+
+        let snap = collector.snapshot(FlowId::new(1)).unwrap();
+        assert_eq!(snap.elements_total, N);
+        assert_eq!(snap.elements_delivered, N);
+        let invocations: Vec<u64> = snap.components.iter().map(|c| c.invocations).collect();
+        assert_eq!(invocations, [N + 1, N, N]);
+    }
+
+    #[test]
+    fn test_record_element_entered_skipped_when_level_off() {
+        let mut config = test_config();
+        config.level = ObservabilityLevel::Off;
+        let collector = ObservabilityCollector::new_for_testing(config);
+        collector
+            .register_flow(FlowId::new(1), &[ComponentId::new(1)], &[StreamId::new(1)])
+            .unwrap();
+
+        collector.record_element_entered(FlowId::new(1));
+
+        assert_eq!(
+            collector.snapshot(FlowId::new(1)).unwrap().elements_total,
+            0
+        );
+    }
+
+    #[test]
+    fn test_record_element_entered_for_an_unregistered_flow_is_ignored() {
+        let collector = ObservabilityCollector::new_for_testing(test_config());
+        collector.record_element_entered(FlowId::new(42));
+        assert!(collector.snapshot(FlowId::new(42)).is_none());
     }
 
     #[test]
@@ -800,15 +890,18 @@ mod tests {
         }
 
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
-        // Percentiles are now populated and monotonically non-decreasing,
-        // including the newly added p90. (Percentile-vs-max is not asserted:
-        // bucketed percentiles are boundary estimates, not raw values.)
+        // Percentiles are now populated, monotonically non-decreasing, and
+        // within the observed range: bucketed estimates are clamped to it.
+        assert_eq!(snap.elements_delivered, 1000);
         assert!(snap.latency_p50_ns > 0, "p50 must be populated");
+        assert!(snap.latency_min_ns <= snap.latency_p50_ns);
         assert!(snap.latency_p50_ns <= snap.latency_p90_ns);
         assert!(snap.latency_p90_ns <= snap.latency_p95_ns);
         assert!(snap.latency_p95_ns <= snap.latency_p99_ns);
         assert!(snap.latency_p99_ns <= snap.latency_p999_ns);
-        assert!(snap.latency_max_ns > 0, "max must be populated");
+        assert!(snap.latency_p999_ns <= snap.latency_max_ns);
+        assert_eq!(snap.latency_min_ns, 1_000);
+        assert_eq!(snap.latency_max_ns, 1_000_000);
     }
 
     #[test]
@@ -857,8 +950,10 @@ mod tests {
         );
 
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
+        let invocations: Vec<u64> = snap.components.iter().map(|c| c.invocations).collect();
         assert_eq!(
-            snap.elements_total, 2,
+            invocations,
+            [1, 1],
             "on_flow_start must pre-allocate metrics so invocations record"
         );
     }
@@ -896,7 +991,7 @@ mod tests {
             InvocationStatus::Ok,
         );
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
-        assert_eq!(snap.elements_total, 1);
+        assert_eq!(snap.components[0].invocations, 1);
     }
 
     #[test]
@@ -909,6 +1004,7 @@ mod tests {
             .register_flow(FlowId::new(1), &[ComponentId::new(1)], &[StreamId::new(1)])
             .unwrap();
 
+        collector.record_element_entered(FlowId::new(1));
         collector.record_invocation(
             FlowId::new(1),
             ComponentId::new(1),
@@ -919,6 +1015,7 @@ mod tests {
 
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
         assert_eq!(snap.elements_total, 0);
+        assert_eq!(snap.components[0].invocations, 0);
     }
 
     #[test]
@@ -980,7 +1077,7 @@ mod tests {
             InvocationStatus::Ok,
         );
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
-        assert_eq!(snap.elements_total, 0);
+        assert_eq!(snap.components[0].invocations, 0);
 
         // Switch to Production → recording resumes.
         collector.set_level(ObservabilityLevel::Production);
@@ -992,7 +1089,7 @@ mod tests {
             InvocationStatus::Ok,
         );
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
-        assert_eq!(snap.elements_total, 1);
+        assert_eq!(snap.components[0].invocations, 1);
 
         // Switch to Diagnostic → still recording.
         collector.set_level(ObservabilityLevel::Diagnostic);
@@ -1004,6 +1101,6 @@ mod tests {
             InvocationStatus::Ok,
         );
         let snap = collector.snapshot(FlowId::new(1)).unwrap();
-        assert_eq!(snap.elements_total, 2);
+        assert_eq!(snap.components[0].invocations, 2);
     }
 }

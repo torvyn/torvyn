@@ -427,6 +427,7 @@ async fn a_failed_flows_outcome_survives_reaping() {
         .spawn_flow(FlowConfig::default_with_topology(topology), instances)
         .await
         .expect("spawn");
+    let spawned = tokio::time::Instant::now();
 
     // Wait until the flow is gone from the live table — the reaped state, and
     // the one that used to be unanswerable.
@@ -451,6 +452,10 @@ async fn a_failed_flows_outcome_survives_reaping() {
         outcome.component_error().is_some(),
         "the outcome must name the error the component returned: {outcome}"
     );
+    // The driver ran and returned, so it measured how long it ran — within
+    // the time this test waited for it.
+    let duration = outcome.duration.expect("a reaped flow's duration");
+    assert!(duration <= spawned.elapsed(), "{duration:?}");
 }
 
 /// A flow that ran to completion is reported as completed, not merely absent.
@@ -478,6 +483,7 @@ async fn a_completed_flows_outcome_survives_reaping() {
         .spawn_flow(FlowConfig::default_with_topology(topology), instances)
         .await
         .expect("spawn");
+    let spawned = tokio::time::Instant::now();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -494,6 +500,10 @@ async fn a_completed_flows_outcome_survives_reaping() {
     let outcome = handle.flow_outcome(flow_id).await.expect("outcome");
     assert!(!outcome.failed(), "a clean run must not report failure");
     assert_eq!(outcome.state, FlowState::Completed);
+    // The flow's own measure of how long it ran: no longer than this test,
+    // which also spent polling intervals waiting for the reap, observed.
+    let duration = outcome.duration.expect("a reaped flow's duration");
+    assert!(duration <= spawned.elapsed(), "{duration:?}");
 }
 
 /// A flow the reactor never issued has no outcome, which must be reported as

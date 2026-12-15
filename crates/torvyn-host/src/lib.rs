@@ -50,7 +50,7 @@ pub mod signal;
 // Re-exports
 pub use builder::{HostBuilder, HostConfig};
 pub use error::{FlowError, HostError, StartupError, StartupStage};
-pub use host::{FlowRecord, FlowStage, HostStatus, TorvynHost};
+pub use host::{FlowRecord, FlowStage, FlowStream, HostStatus, TorvynHost};
 // Re-exported so a caller reading a flow's outcome does not have to depend on
 // the reactor crate directly.
 pub use inspection::{FlowSummary, InspectionHandle};

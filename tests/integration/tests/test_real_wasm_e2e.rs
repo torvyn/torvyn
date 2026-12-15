@@ -450,10 +450,17 @@ async fn test_host_start_flow_runs_real_pipeline_to_completion() {
             .map(|c| c.invocations)
             .collect::<Vec<_>>(),
     );
-    // Element-level recording happened, with no invocation errors on a clean run.
-    assert!(
-        snapshot.elements_total > 0,
-        "the pipeline processed {ELEMENT_COUNT} elements but recorded zero invocations",
+    // Each element is counted once, where it entered at the source, and once
+    // where the sink consumed it. Counting invocations instead reported
+    // 3 * ELEMENT_COUNT + 1 — one per stage per element, plus the source's
+    // final empty pull.
+    assert_eq!(
+        snapshot.elements_total, ELEMENT_COUNT,
+        "every element must be counted exactly once",
+    );
+    assert_eq!(
+        snapshot.elements_delivered, ELEMENT_COUNT,
+        "every element must be delivered to the sink exactly once",
     );
     assert_eq!(
         snapshot.errors_total, 0,
@@ -513,9 +520,9 @@ async fn test_host_run_returns_on_finite_pipeline_completion() {
         .observability()
         .snapshot(flows[0].flow_id)
         .expect("the completed flow must have recorded metrics");
-    assert!(
-        snapshot.elements_total > 0,
-        "run() returned but the pipeline recorded no processed elements",
+    assert_eq!(
+        snapshot.elements_total, ELEMENT_COUNT,
+        "run() returned but the pipeline did not process every element",
     );
     assert_eq!(
         snapshot.errors_total, 0,
@@ -564,9 +571,13 @@ async fn test_host_run_single_flow_pattern_reports_real_metrics() {
         .observability()
         .snapshot(flow_id)
         .expect("a completed flow must have recorded metrics");
-    assert!(
-        snapshot.elements_total > 0,
-        "the run summary would report zero elements processed",
+    assert_eq!(
+        snapshot.elements_total, ELEMENT_COUNT,
+        "the run summary reports the elements the source produced",
+    );
+    assert_eq!(
+        snapshot.elements_delivered, ELEMENT_COUNT,
+        "the run summary reports the elements the sink consumed",
     );
     assert_eq!(snapshot.errors_total, 0, "a clean run reports no errors");
     assert_eq!(
@@ -588,13 +599,49 @@ async fn test_host_run_single_flow_pattern_reports_real_metrics() {
         snapshot.latency_p50_ns > 0,
         "end-to-end latency must be recorded (was a dead metric before)",
     );
-    // Percentiles from the same histogram are monotonically non-decreasing.
-    // (Percentile-vs-max is not asserted: bucketed percentiles are boundary
-    // estimates that can exceed the true max for small sample counts.)
+    // Percentiles from the same histogram are monotonically non-decreasing,
+    // and bounded by the latencies actually observed. Bucket interpolation
+    // alone could put p99.9 above the maximum printed beside it.
+    assert!(snapshot.latency_min_ns <= snapshot.latency_p50_ns);
     assert!(snapshot.latency_p50_ns <= snapshot.latency_p90_ns);
     assert!(snapshot.latency_p90_ns <= snapshot.latency_p95_ns);
     assert!(snapshot.latency_p95_ns <= snapshot.latency_p99_ns);
+    assert!(snapshot.latency_p99_ns <= snapshot.latency_p999_ns);
+    assert!(snapshot.latency_p999_ns <= snapshot.latency_max_ns);
     assert!(snapshot.latency_max_ns > 0, "max latency must be recorded");
+
+    // The host records which stages each stream connects and how deep its
+    // queue is, under the stream ids the metrics use — what lets `torvyn
+    // bench` name a queue and give its real capacity.
+    let streams: Vec<(u64, String, String, usize)> = flows[0]
+        .streams
+        .iter()
+        .map(|s| {
+            (
+                s.stream_id.as_u64(),
+                s.from.clone(),
+                s.to.clone(),
+                s.capacity,
+            )
+        })
+        .collect();
+    assert_eq!(
+        streams,
+        [
+            (
+                0,
+                "source".to_owned(),
+                "processor".to_owned(),
+                torvyn_types::DEFAULT_QUEUE_DEPTH
+            ),
+            (
+                1,
+                "processor".to_owned(),
+                "sink".to_owned(),
+                torvyn_types::DEFAULT_QUEUE_DEPTH
+            ),
+        ]
+    );
 }
 
 /// **Test G** — the ownership invariant: after a real Source → Processor
@@ -835,8 +882,8 @@ async fn test_production_level_records_no_spans_for_real_wasm_pipeline() {
         .observability()
         .snapshot(flow_id)
         .expect("metrics are recorded at Production level");
-    assert!(
-        snapshot.elements_total > 0,
+    assert_eq!(
+        snapshot.elements_total, ELEMENT_COUNT,
         "metrics must still be recorded"
     );
 
@@ -1276,6 +1323,7 @@ async fn test_host_runs_a_fanned_out_flow_definition_to_completion() {
     flow.nodes.insert("audit".to_owned(), audit);
     let mut to_audit: EdgeDef = flow.edges[1].clone();
     to_audit.to.node = "audit".to_owned();
+    to_audit.queue_depth = Some(8);
     flow.edges.push(to_audit);
 
     let mut host = HostBuilder::new()
@@ -1320,6 +1368,30 @@ async fn test_host_runs_a_fanned_out_flow_definition_to_completion() {
     let mut invocations: Vec<u64> = snapshot.components.iter().map(|c| c.invocations).collect();
     invocations.sort_unstable();
     assert_eq!(invocations, vec![N, N, N, N + 1]);
+
+    // N elements entered; each reached both sinks.
+    assert_eq!(snapshot.elements_total, N);
+    assert_eq!(snapshot.elements_delivered, 2 * N);
+
+    // The branch's own queue depth is the one the host reports for it.
+    let record = host
+        .list_flows()
+        .await
+        .into_iter()
+        .find(|record| record.flow_id == flow_id)
+        .expect("the flow's record");
+    let audit_stream = record
+        .streams
+        .iter()
+        .find(|s| s.to == "audit")
+        .expect("the branch to audit");
+    assert_eq!(audit_stream.from, "processor");
+    assert_eq!(audit_stream.capacity, 8);
+    assert!(record
+        .streams
+        .iter()
+        .filter(|s| s.to != "audit")
+        .all(|s| s.capacity == torvyn_types::DEFAULT_QUEUE_DEPTH));
 }
 
 // ===========================================================================

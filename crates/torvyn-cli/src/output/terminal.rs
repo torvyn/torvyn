@@ -91,6 +91,27 @@ pub fn print_tree(ctx: &OutputContext, entries: &[(usize, &str, bool)]) {
     }
 }
 
+/// Format a duration in seconds at a precision that keeps a short one
+/// readable: `1.25s`, `8.6ms`, `113µs`.
+///
+/// A flow can finish in well under a millisecond, and printed as `0.00s` it
+/// reads as no time at all beside the throughput computed from it.
+///
+/// The unit is chosen after rounding to the precision it is printed at, so a
+/// value just under a unit boundary moves up to the next unit rather than
+/// printing as `1000µs` or `1000.0ms`.
+pub fn format_duration(secs: f64) -> String {
+    let micros = (secs * 1_000_000.0).round();
+    if micros < 1_000.0 {
+        return format!("{micros:.0}µs");
+    }
+    let millis = (secs * 10_000.0).round() / 10.0;
+    if millis < 1_000.0 {
+        return format!("{millis:.1}ms");
+    }
+    format!("{secs:.2}s")
+}
+
 /// Format bytes into human-readable string (e.g., "4.2 MiB").
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -101,5 +122,31 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_duration_picks_a_unit_that_shows_the_value() {
+        assert_eq!(format_duration(12.345), "12.35s");
+        assert_eq!(format_duration(1.0), "1.00s");
+        assert_eq!(format_duration(0.999), "999.0ms");
+        assert_eq!(format_duration(0.008_64), "8.6ms");
+        assert_eq!(format_duration(0.001), "1.0ms");
+        assert_eq!(format_duration(0.000_113), "113µs");
+        assert_eq!(format_duration(0.0), "0µs");
+    }
+
+    #[test]
+    fn test_format_duration_rounds_before_choosing_a_unit() {
+        // Just under a boundary, the value rounds up into the next unit.
+        assert_eq!(format_duration(0.000_999_6), "1.0ms");
+        assert_eq!(format_duration(0.999_96), "1.00s");
+        // Just under, but rounding down, it stays where it is.
+        assert_eq!(format_duration(0.000_999_4), "999µs");
+        assert_eq!(format_duration(0.999_94), "999.9ms");
     }
 }

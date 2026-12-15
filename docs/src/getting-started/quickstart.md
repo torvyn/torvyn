@@ -206,7 +206,7 @@ component = "file://./target/wasm32-wasip2/debug/my_transform.wasm"
 interface = "torvyn:streaming/processor"
 ```
 
-Now run the pipeline with a limited number of elements:
+Now run the pipeline:
 
 ```bash
 torvyn run
@@ -215,27 +215,28 @@ torvyn run
 Expected output:
 
 ```
-▶ Running flow "main" (limit: 10 elements)
+▶ Running flow "main"
 
 Hello, Torvyn! (1)
 Hello, Torvyn! (2)
 Hello, Torvyn! (3)
-Hello, Torvyn! (4)
-Hello, Torvyn! (5)
-Hello, Torvyn! (6)
-Hello, Torvyn! (7)
-Hello, Torvyn! (8)
-Hello, Torvyn! (9)
-Hello, Torvyn! (10)
+...
+Hello, Torvyn! (998)
+Hello, Torvyn! (999)
+Hello, Torvyn! (1000)
 
   ── Summary ──────────────
-  Flow:        main
-  Elements:    10
-  Duration:    0.03s
-  Throughput:  ~333 elem/s
+  Duration:  8.7ms
+  Elements:  1000
+  Delivered:  1000
+  Throughput:  114841 elem/s
+  Errors:  0
+  Flow state:  Completed
 ```
 
-`torvyn run` loads the compiled component into the Torvyn host runtime, instantiates it inside a WebAssembly sandbox, connects it to a built-in test source (which generates numbered greeting messages), and drives data through the pipeline. The `--limit 10` flag stops the pipeline after 10 elements.
+`torvyn run` loads the compiled components into the Torvyn host runtime, instantiates each inside a WebAssembly sandbox, and drives data from the example source (which generates numbered greeting messages) through your transform to the sink. The source produces 1,000 elements and then completes, and the flow completes with it.
+
+`Elements` counts what the source produced — each element once, however many stages it passes through — and `Delivered` counts what the sink consumed. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Throughput` is elements over the run's duration.
 
 ## Step 8: Trace the Execution
 
@@ -291,39 +292,45 @@ Expected output:
 ▶ Benchmarking flow "main" (warmup: 2s, duration: 5s)
 
   ── Throughput ───────────
-  Elements/s:     128,450
-  Bytes/s:        2.4 MiB/s
+  Measured over:  7.0ms
+  Elements/s:  143678
+  Delivered/s:  143678
+  Copied/s:  10.9 MiB
 
-  ── Latency (µs) ────────
-  p50:            3.2
-  p90:            4.8
-  p95:            5.9
-  p99:            12.1
-  p999:           48.3
-  max:            210.5
+  ── Latency (µs) ─────────
+  p50:  4.0
+  p90:  7.4
+  p95:  8.8
+  p99:  9.9
+  p999:  88.0
+  max:  88.0
 
   ── Per-Component Latency (µs, p50) ──
-  source:         1.4
-  transform:      1.2
-  sink:           0.6
+  sink:  3.6
+  source:  1.8
+  transform:  1.8
 
   ── Resources ────────────
-  Buffer allocs:  642,250
-  Pool reuse rate: 94.2%
-  Total copies:   0
-  Peak memory:    1.2 MiB
+  Buffer allocs:  2000
+  Pool reuse rate:  100.0%
+  Total copies:  4000
 
   ── Scheduling ───────────
-  Total wakeups:  642,250
-  Backpressure:   0 events
-  Queue peak:     4 / 256
+  Backpressure events:  0
+
+  ── Queue Peaks (whole run) ──
+  source → transform:  1 / 64
+  transform → sink:  1 / 64
+
+  Result saved to: ./.torvyn/bench/2026-12-15T12-54-14.json
+warning: Flow "main" completed during warmup, after 7.0ms. It has a finite source, so there was no sustained load to measure; the report covers the whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose source does not terminate.
 ```
 
-The benchmark report includes latency percentiles (not just averages — tail latency matters), per-component breakdowns, resource usage including buffer allocation behavior and copy counts, and scheduling metrics like backpressure events and queue utilization. The 2-second warmup period is excluded from measurements to avoid cold-start effects.
+The benchmark report includes latency percentiles (not just averages — tail latency matters), per-component processing time, buffer allocations and copy counts, and each queue's peak depth against its capacity. Every figure covers the measurement window, after the warmup: counters and latency percentiles alike. The one exception is a queue's peak, a high-water mark that cannot be split at the end of the warmup, so it covers the whole run.
 
-The pipeline built here has a finite source: it emits its elements and completes, in well under the warmup period. `torvyn bench` detects that, ends both phases at the point the flow finishes, and reports the run that actually happened rather than the empty window that would otherwise follow it. Benchmarking under sustained load needs a source that does not terminate.
+The pipeline built here has a finite source: it emits its elements and completes, in well under the warmup period. `torvyn bench` detects that, ends both phases at the point the flow finishes, and reports the run that actually happened rather than the empty window that would otherwise follow it — which is what the warning says. Benchmarking under sustained load needs a source that does not terminate.
 
-> **Note:** The numbers shown above are illustrative. Actual performance depends on your hardware, the complexity of your component logic, and the data being processed. Torvyn's benchmarking methodology is designed to produce reproducible results — run the same benchmark multiple times and compare.
+> **Note:** The numbers shown above come from a single run on one development machine. Yours depend on your hardware, the complexity of your component logic, and the data being processed — run the same benchmark several times and compare.
 
 ## Step 10: Package the Component
 

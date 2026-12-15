@@ -45,6 +45,7 @@ torvyn-observability.workspace = true
 torvyn-packaging.workspace = true
 torvyn-linker.workspace = true
 torvyn-pipeline.workspace = true
+torvyn-resources.workspace = true
 torvyn-security.workspace = true
 
 [features]

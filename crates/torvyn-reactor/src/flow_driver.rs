@@ -55,6 +55,15 @@ pub struct FlowOutcome {
     /// Why it terminated. `None` for a flow that is still running, and for a
     /// flow that ran to completion without any cancellation being recorded.
     pub reason: Option<CancellationReason>,
+    /// How long the flow ran, from entering `Running` to its terminal state,
+    /// as its driver measured it.
+    ///
+    /// Anyone timing a flow from outside — polling until it has finished —
+    /// measures the polling as well: `torvyn run` waits in 25 ms steps, which
+    /// more than doubled the duration of a flow that took 26 ms and halved its
+    /// throughput. `None` until the flow's task has been reaped, and for a
+    /// flow whose driver panicked.
+    pub duration: Option<Duration>,
 }
 
 impl FlowOutcome {
@@ -579,6 +588,10 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                 // sequence every later stage carries forward.
                 let sequence = self.take_sequence();
                 self.current_element_sequence = Some(sequence);
+                // Counted here, once, at entry. Every later stage invokes on
+                // the same element, so an invocation count is not an
+                // element count.
+                self.event_sink.record_element_entered(self.flow_id);
                 self.deliver_to_all_outputs(
                     stage_idx,
                     StreamElementRef {
@@ -1741,6 +1754,7 @@ mod tests {
         let outcome = FlowOutcome {
             state,
             reason: observed.reason().cloned(),
+            duration: None,
         };
         assert!(!outcome.failed());
         assert!(outcome.failing_component().is_none());
@@ -1756,6 +1770,7 @@ mod tests {
                 component: ComponentId::new(7),
                 error: ProcessError::InvalidInput("bad".into()),
             }),
+            duration: None,
         };
 
         assert!(outcome.failed());
@@ -1774,6 +1789,7 @@ mod tests {
         let cancelled = FlowOutcome {
             state: FlowState::Cancelled,
             reason: Some(CancellationReason::OperatorRequest),
+            duration: None,
         };
         assert!(!cancelled.failed());
         assert!(cancelled.failing_component().is_none());
@@ -1782,6 +1798,7 @@ mod tests {
         let bare = FlowOutcome {
             state: FlowState::Completed,
             reason: None,
+            duration: None,
         };
         assert_eq!(bare.to_string(), FlowState::Completed.to_string());
     }
@@ -1943,6 +1960,8 @@ mod tests {
     struct RecordingSink {
         invocations: std::sync::Mutex<Vec<(ComponentId, u64, u64)>>,
         spans: std::sync::Mutex<Vec<(ComponentId, u64, u64, u64)>>,
+        elements_entered: std::sync::atomic::AtomicU64,
+        deliveries: std::sync::atomic::AtomicU64,
         level: ObservabilityLevel,
     }
 
@@ -1984,6 +2003,16 @@ mod tests {
             _: u64,
             _: torvyn_types::CopyReason,
         ) {
+        }
+
+        fn record_element_entered(&self, _flow_id: FlowId) {
+            self.elements_entered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn record_flow_latency(&self, _flow_id: FlowId, _latency_ns: u64) {
+            self.deliveries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         fn record_element_span(
@@ -2086,6 +2115,30 @@ mod tests {
                 end_ns.saturating_sub(start_ns) < 10_000_000_000,
                 "component {component_id}: implausible duration {} ns",
                 end_ns.saturating_sub(start_ns),
+            );
+        }
+    }
+
+    /// Regression test. Elements were counted in `record_invocation`, which
+    /// fires once per stage per element plus once for the source's final,
+    /// empty pull: a three-stage flow of N elements reported 3N + 1 of them,
+    /// and `torvyn run` and `torvyn bench` printed three times the real
+    /// throughput.
+    #[tokio::test]
+    async fn test_each_element_is_recorded_once_at_entry_and_once_per_delivery() {
+        use std::sync::atomic::Ordering;
+        const ELEMENTS: u64 = 25;
+
+        for three_stage in [false, true] {
+            let sink = run_recorded(ELEMENTS, three_stage, ObservabilityLevel::Production).await;
+            let stages = if three_stage { 3 } else { 2 };
+
+            assert_eq!(sink.elements_entered.load(Ordering::Relaxed), ELEMENTS);
+            assert_eq!(sink.deliveries.load(Ordering::Relaxed), ELEMENTS);
+            // What used to be reported as the element count.
+            assert_eq!(
+                sink.invocations.lock().expect("invocations mutex").len() as u64,
+                stages * ELEMENTS + 1,
             );
         }
     }

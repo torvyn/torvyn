@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -27,8 +28,9 @@ use torvyn_engine::{
 };
 use torvyn_resources::{DefaultResourceManager, OwnerId};
 use torvyn_types::{
-    BackpressurePolicy, BackpressureSignal, BufferHandle, ComponentId, ComponentRole, ElementMeta,
-    FlowId, FlowState, NoopEventSink, ProcessError, StreamId,
+    BackpressurePolicy, BackpressureSignal, BufferHandle, ComponentId, ComponentRole, CopyReason,
+    ElementMeta, EventSink, FlowId, FlowState, InvocationStatus, ObservabilityLevel, ProcessError,
+    ResourceId, StreamId,
 };
 
 use torvyn_reactor::{
@@ -322,11 +324,72 @@ fn manager_for(topology: &FlowTopology) -> Arc<DefaultResourceManager> {
     resources
 }
 
+/// An [`EventSink`] counting what observability counts a flow's elements by:
+/// one entry per element a source emits, one delivery per element a sink
+/// consumes — and keeping each backpressure transition, from which
+/// observability derives how long a stream stalled.
+#[derive(Default)]
+struct ElementCounts {
+    entered: AtomicU64,
+    delivered: AtomicU64,
+    backpressure: Mutex<Vec<(StreamId, bool, u64)>>,
+}
+
+impl EventSink for ElementCounts {
+    fn record_invocation(&self, _: FlowId, _: ComponentId, _: u64, _: u64, _: InvocationStatus) {}
+
+    fn record_element_transfer(&self, _: FlowId, _: StreamId, _: u64, _: u32) {}
+
+    fn record_backpressure(
+        &self,
+        _: FlowId,
+        stream: StreamId,
+        activated: bool,
+        _: u32,
+        timestamp_ns: u64,
+    ) {
+        self.backpressure
+            .lock()
+            .unwrap()
+            .push((stream, activated, timestamp_ns));
+    }
+
+    fn record_copy(
+        &self,
+        _: FlowId,
+        _: ResourceId,
+        _: ComponentId,
+        _: ComponentId,
+        _: u64,
+        _: CopyReason,
+    ) {
+    }
+
+    fn record_element_entered(&self, _: FlowId) {
+        self.entered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_flow_latency(&self, _: FlowId, _: u64) {
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn level(&self) -> ObservabilityLevel {
+        ObservabilityLevel::Production
+    }
+}
+
 /// How a run ended.
 struct Run {
     state: FlowState,
     reason: Option<CancellationReason>,
     elements_per_stream: Vec<u64>,
+    /// Elements the sources emitted, as observability counts them.
+    elements_entered: u64,
+    /// Elements the sinks consumed, one per element per sink.
+    elements_delivered: u64,
+    /// Backpressure transitions reported, in order: stream, whether it
+    /// activated, and when.
+    backpressure: Vec<(StreamId, bool, u64)>,
 }
 
 /// Drive `topology` to completion with every queue `capacity` deep.
@@ -375,6 +438,7 @@ async fn run(topology: FlowTopology, invoker: &Arc<BufferInvoker>, capacity: usi
 
     let cancellation = FlowCancellation::new();
     let observed = cancellation.clone();
+    let counts = Arc::new(ElementCounts::default());
     let (event_tx, _event_rx) = mpsc::channel(4096);
     let driver = FlowDriver::new(
         FLOW,
@@ -382,7 +446,7 @@ async fn run(topology: FlowTopology, invoker: &Arc<BufferInvoker>, capacity: usi
         instances,
         streams,
         Arc::clone(invoker),
-        NoopEventSink,
+        Arc::clone(&counts),
         cancellation,
         event_tx,
     );
@@ -392,10 +456,14 @@ async fn run(topology: FlowTopology, invoker: &Arc<BufferInvoker>, capacity: usi
     for (id, metrics) in &stats.stream_stats {
         elements_per_stream[id.as_u64() as usize] = metrics.elements_total;
     }
+    let backpressure = counts.backpressure.lock().unwrap().clone();
     Run {
         state,
         reason: observed.reason().cloned(),
         elements_per_stream,
+        elements_entered: counts.entered.load(Ordering::Relaxed),
+        elements_delivered: counts.delivered.load(Ordering::Relaxed),
+        backpressure,
     }
 }
 
@@ -428,6 +496,11 @@ async fn a_source_fanned_out_to_two_sinks_delivers_every_element_to_both() {
     assert_eq!(invoker.payloads_at(2), expected(1, N, ""));
     assert_eq!(invoker.payloads_at(3), expected(1, N, ""));
     assert_eq!(outcome.elements_per_stream, vec![N, N]);
+
+    // Observability counts each element once, at the source, and once per
+    // sink it reached.
+    assert_eq!(outcome.elements_entered, N);
+    assert_eq!(outcome.elements_delivered, 2 * N);
 
     // Each element is one emission, so both branches see it under the same
     // sequence number.
@@ -475,6 +548,9 @@ async fn a_processor_fanned_out_to_two_sinks_delivers_every_element_to_both() {
     assert_eq!(invoker.payloads_at(3), expected(1, N, "|p2"));
     assert_eq!(invoker.payloads_at(4), expected(1, N, "|p2"));
     assert_eq!(outcome.elements_per_stream, vec![N, N, N]);
+    // A processor's output is the same element, not a new one entering.
+    assert_eq!(outcome.elements_entered, N);
+    assert_eq!(outcome.elements_delivered, 2 * N);
 
     // Only the processor's output is shared; the source feeds one stream.
     assert_eq!(invoker.shares(), vec![2; N as usize]);
@@ -541,6 +617,8 @@ async fn a_diamond_delivers_each_element_once_along_each_path() {
     wanted.sort();
     assert_eq!(arrived, wanted);
     assert_eq!(resources.live_resource_count(), 0);
+    assert_eq!(outcome.elements_entered, N);
+    assert_eq!(outcome.elements_delivered, 2 * N);
 }
 
 /// A pipeline without fan-out must not pay for it: nothing is shared.
@@ -635,6 +713,9 @@ async fn two_sources_feeding_one_sink_are_pulled_in_turn() {
     assert_eq!(outcome.state, FlowState::Completed, "{:?}", outcome.reason);
     let arrivals = invoker.payloads_at(3);
     assert_eq!(arrivals.len() as u64, 2 * N);
+    // Two sources, N elements each: every one enters and is delivered once.
+    assert_eq!(outcome.elements_entered, 2 * N);
+    assert_eq!(outcome.elements_delivered, 2 * N);
     for (i, payload) in arrivals.iter().enumerate() {
         let source = if i % 2 == 0 { 1 } else { 2 };
         assert_eq!(
@@ -732,6 +813,35 @@ async fn a_fanned_out_source_hears_each_congestion_once() {
     assert_eq!(invoker.payloads_at(2), expected(1, 8, ""));
     assert_eq!(invoker.payloads_at(3), expected(1, 8, ""));
     assert_eq!(resources.live_resource_count(), 0);
+
+    // Observability measures a stall as the time between a stream's
+    // activation and its deactivation, so each stream's transitions must
+    // alternate, starting with an activation, in non-decreasing time — and
+    // a completed flow has drained every queue, so none is left stalled.
+    assert!(
+        !outcome.backpressure.is_empty(),
+        "no transition was reported"
+    );
+    for stream in [StreamId::new(0), StreamId::new(1)] {
+        let transitions: Vec<(bool, u64)> = outcome
+            .backpressure
+            .iter()
+            .filter(|(id, _, _)| *id == stream)
+            .map(|&(_, activated, at)| (activated, at))
+            .collect();
+        for (i, (activated, _)) in transitions.iter().enumerate() {
+            assert_eq!(*activated, i % 2 == 0, "stream {stream}: {transitions:?}");
+        }
+        assert!(
+            transitions.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+            "stream {stream}: timestamps go backwards: {transitions:?}"
+        );
+        assert_eq!(
+            transitions.len() % 2,
+            0,
+            "stream {stream} is still stalled: {transitions:?}"
+        );
+    }
 }
 
 /// The slowest branch sets the pace. With queues one deep, the source cannot

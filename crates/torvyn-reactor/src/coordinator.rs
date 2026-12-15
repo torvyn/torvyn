@@ -168,6 +168,8 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                     Some(entry) => Some(FlowOutcome {
                         state: entry.handle.state,
                         reason: entry.handle.cancellation.reason().cloned(),
+                        // Known only once the driver has returned its stats.
+                        duration: None,
                     }),
                     None => self.outcomes.get(&flow_id).cloned(),
                 };
@@ -508,9 +510,16 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                 // is the one the driver set.
                 let reason = handle.cancellation.reason().cloned();
                 match join_handle.await {
-                    Ok((_, state, _stats)) => {
+                    Ok((_, state, stats)) => {
                         debug!(flow_id = %flow_id, state = %state, "flow reaped");
-                        self.retain_outcome(flow_id, FlowOutcome { state, reason });
+                        self.retain_outcome(
+                            flow_id,
+                            FlowOutcome {
+                                state,
+                                reason,
+                                duration: Some(stats.total_duration),
+                            },
+                        );
                     }
                     Err(e) => {
                         error!(flow_id = %flow_id, error = %e, "flow task panicked");
@@ -527,6 +536,7 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                                         "the flow driver task panicked: {e}"
                                     )),
                                 }),
+                                duration: None,
                             },
                         );
                     }

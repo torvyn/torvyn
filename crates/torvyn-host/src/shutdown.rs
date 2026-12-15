@@ -233,6 +233,7 @@ mod tests {
                     name: "test".into(),
                     state: FlowState::Completed,
                     stages: Vec::new(),
+                    streams: Vec::new(),
                 },
             );
         }
@@ -254,6 +255,7 @@ mod tests {
                     name: "stuck".into(),
                     state: FlowState::Running,
                     stages: Vec::new(),
+                    streams: Vec::new(),
                 },
             );
         }
@@ -285,6 +287,7 @@ mod tests {
                     name: "cancelled-flow".into(),
                     state: FlowState::Cancelled,
                     stages: Vec::new(),
+                    streams: Vec::new(),
                 },
             );
         }

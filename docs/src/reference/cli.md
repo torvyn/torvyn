@@ -187,23 +187,26 @@ Options:
   --log-level <LEVEL>     info (default) only; any other level refused
 ```
 
-Runs `torvyn check` and `torvyn link` implicitly before execution. Displays real-time throughput and error counters. Prints summary statistics on completion or Ctrl+C.
+Runs `torvyn check` and `torvyn link` implicitly before execution. Prints a summary when the flow ends — on completion, on `--timeout`, or on Ctrl+C.
+
+`Elements` counts what the flow's sources produced — each element once, however many stages it passes through — and `Delivered` counts what its sinks consumed, one per element per sink. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Duration` is the flow's own, as the runtime measured it from start to end — or, for a run stopped early by `--timeout` or Ctrl+C, the time until it was stopped — and `Throughput` is elements over that duration.
 
 The summary ends with the state the flow terminated in. A flow that failed is reported as a failure: the command names the node that failed and the error it returned, and exits non-zero.
 
 ```
   -- Summary ------------------------------------------------------------
-  Duration:  0.05s
-  Elements:  2
-  Throughput:  37 elem/s
+  Duration:  102µs
+  Elements:  1
+  Delivered:  0
+  Throughput:  9844 elem/s
   Errors:  1
-  Peak memory:  0 B
   Flow state:  Failed
 
 error: flow "main" failed: component "transform" returned process error: invalid
-       input — payload is not valid UTF-16.
+       input — payload rejected at sequence 0. Check that upstream components
+       produce elements matching this component's expected schema.
 
-  context: 2 element(s) had been processed when the flow stopped. Run `torvyn
+  context: 1 element(s) had been processed when the flow stopped. Run `torvyn
            trace` to see each element's path through the pipeline.
 ```
 
@@ -283,9 +286,17 @@ Options:
   --baseline <NAME>       NOT IMPLEMENTED — refused
 ```
 
-Reports throughput, latency percentiles, per-component breakdown, queue statistics, buffer reuse rate, copy accounting, and scheduling metrics.
+Reports, over the measurement window that follows the warmup:
 
-A benchmark assumes a source that keeps producing. If the flow finishes on its own — which every example and the scaffolded project does, in milliseconds — both the warmup and the measurement window end at that point, and the report covers the whole run rather than the empty window that would otherwise follow it. The report carries a `completion_note` saying so. To benchmark under sustained load, use a source that does not terminate.
+- **Throughput** — elements the sources produced per second, deliveries to sinks per second (one per element per sink), and bytes copied across component boundaries per second.
+- **Latency** — end-to-end percentiles, from an element's entry at its source to its consumption at a sink. They are estimates from a fixed-bucket histogram, bounded by the latencies actually observed, and computed from the window's samples alone, so the warmup does not reach them.
+- **Per-component latency** — each component's processing time per invocation.
+- **Resources** — buffers allocated, the share of them a buffer pool served rather than the system allocator (`n/a` when nothing was allocated), and buffer copies.
+- **Scheduling** — backpressure activations, and each stream connection's peak queue depth against the capacity it was configured with. A peak is a high-water mark, which cannot be split at the end of the warmup, so it covers the whole run.
+
+Nothing is reported that the runtime does not measure: there is no peak-memory or scheduler-wakeup figure.
+
+A benchmark assumes a source that keeps producing. If the flow finishes on its own during the warmup — which every example and the scaffolded project does, in milliseconds — the report covers the whole run rather than the empty window that would otherwise follow it. If it finishes during the measurement window, the window ends there. Either way a warning says so, and the saved report carries the same text as `completion_note`. To benchmark under sustained load, use a source that does not terminate.
 
 Reports are written to `.torvyn/bench/<timestamp>.json`.
 

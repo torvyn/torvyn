@@ -6,6 +6,8 @@
 //! Per HLI Doc 05 §3.2: metrics are organized hierarchically and allocated
 //! at flow creation time.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{Counter, Gauge, Histogram, LATENCY_BUCKETS_NS};
 use torvyn_types::{ComponentId, FlowId, StreamId};
 
@@ -22,7 +24,12 @@ use torvyn_types::{ComponentId, FlowId, StreamId};
 pub struct FlowMetrics {
     /// Flow identifier.
     pub flow_id: FlowId,
-    /// Total elements processed through this flow.
+    /// Elements the flow's sources produced.
+    ///
+    /// Each element is counted once, when it enters the pipeline, however
+    /// many stages and branches it then passes through. Deliveries to sinks
+    /// are counted by [`end_to_end_latency`](Self::end_to_end_latency), which
+    /// records one sample per element a sink consumes.
     pub elements_total: Counter,
     /// Total elements that produced errors.
     pub errors_total: Counter,
@@ -30,7 +37,8 @@ pub struct FlowMetrics {
     pub copies_total: Counter,
     /// Total bytes copied across all operations.
     pub copy_bytes_total: Counter,
-    /// End-to-end latency histogram (ns).
+    /// End-to-end latency histogram (ns): one sample per element a sink
+    /// consumes, from the element's entry at the source.
     pub end_to_end_latency: Histogram,
     /// Per-component metrics.
     pub components: Vec<ComponentMetrics>,
@@ -163,11 +171,19 @@ pub struct StreamMetrics {
     pub queue_depth_peak: Gauge,
     /// Total backpressure activation events.
     pub backpressure_events: Counter,
-    /// Cumulative backpressure duration (ns).
+    /// Cumulative backpressure duration (ns), accumulated as each episode
+    /// ends. An episode still in progress is not counted until it does.
     pub backpressure_duration_ns: Counter,
     /// Queue wait time histogram (ns).
     pub queue_wait_time: Histogram,
+    /// When the current backpressure episode began (ns since the Unix
+    /// epoch), or [`NOT_BACKPRESSURED`] when there is none.
+    backpressure_since_ns: AtomicU64,
 }
+
+/// Marks a stream with no backpressure episode in progress. No timestamp
+/// reaches it: nanoseconds since the epoch overflow `u64` in 2554.
+const NOT_BACKPRESSURED: u64 = u64::MAX;
 
 impl StreamMetrics {
     /// # COLD PATH
@@ -180,6 +196,39 @@ impl StreamMetrics {
             backpressure_events: Counter::new(),
             backpressure_duration_ns: Counter::new(),
             queue_wait_time: Histogram::new(LATENCY_BUCKETS_NS),
+            backpressure_since_ns: AtomicU64::new(NOT_BACKPRESSURED),
+        }
+    }
+
+    /// Record that backpressure activated at `timestamp_ns`: count the
+    /// episode and note when it began.
+    ///
+    /// # WARM PATH — called per backpressure transition.
+    #[inline]
+    pub fn backpressure_activated(&self, timestamp_ns: u64) {
+        self.backpressure_events.increment(1);
+        self.backpressure_since_ns
+            .store(timestamp_ns, Ordering::Relaxed);
+    }
+
+    /// Record that backpressure deactivated at `timestamp_ns`, adding the
+    /// episode's length to [`backpressure_duration_ns`].
+    ///
+    /// A deactivation with no recorded activation adds nothing; neither does
+    /// one timestamped before its activation, which only a wall clock stepped
+    /// backwards can produce.
+    ///
+    /// # WARM PATH — called per backpressure transition.
+    ///
+    /// [`backpressure_duration_ns`]: Self::backpressure_duration_ns
+    #[inline]
+    pub fn backpressure_deactivated(&self, timestamp_ns: u64) {
+        let since = self
+            .backpressure_since_ns
+            .swap(NOT_BACKPRESSURED, Ordering::Relaxed);
+        if since != NOT_BACKPRESSURED {
+            self.backpressure_duration_ns
+                .increment(timestamp_ns.saturating_sub(since));
         }
     }
 }
@@ -260,5 +309,55 @@ mod tests {
         sm.queue_depth_peak.update_max(5);
         assert_eq!(sm.queue_depth.read(), 5);
         assert_eq!(sm.queue_depth_peak.read(), 10);
+    }
+
+    #[test]
+    fn test_stream_metrics_accumulate_backpressure_duration_per_episode() {
+        let sm = StreamMetrics::new(StreamId::new(1));
+        sm.backpressure_activated(1_000);
+        sm.backpressure_deactivated(1_750);
+        sm.backpressure_activated(5_000);
+        sm.backpressure_deactivated(5_250);
+
+        assert_eq!(sm.backpressure_events.read(), 2);
+        assert_eq!(sm.backpressure_duration_ns.read(), 750 + 250);
+    }
+
+    #[test]
+    fn test_stream_metrics_episode_in_progress_is_not_yet_counted() {
+        let sm = StreamMetrics::new(StreamId::new(1));
+        sm.backpressure_activated(1_000);
+        assert_eq!(sm.backpressure_events.read(), 1);
+        assert_eq!(sm.backpressure_duration_ns.read(), 0);
+    }
+
+    #[test]
+    fn test_stream_metrics_unmatched_deactivation_adds_nothing() {
+        let sm = StreamMetrics::new(StreamId::new(1));
+        // No activation first.
+        sm.backpressure_deactivated(9_000);
+        // A second deactivation after a completed episode.
+        sm.backpressure_activated(1_000);
+        sm.backpressure_deactivated(1_500);
+        sm.backpressure_deactivated(9_000);
+
+        assert_eq!(sm.backpressure_duration_ns.read(), 500);
+    }
+
+    #[test]
+    fn test_stream_metrics_backwards_clock_adds_nothing() {
+        let sm = StreamMetrics::new(StreamId::new(1));
+        sm.backpressure_activated(2_000);
+        sm.backpressure_deactivated(1_000);
+        assert_eq!(sm.backpressure_duration_ns.read(), 0);
+    }
+
+    #[test]
+    fn test_stream_metrics_episode_may_begin_at_timestamp_zero() {
+        // Zero is a timestamp like any other; only `u64::MAX` means "none".
+        let sm = StreamMetrics::new(StreamId::new(1));
+        sm.backpressure_activated(0);
+        sm.backpressure_deactivated(400);
+        assert_eq!(sm.backpressure_duration_ns.read(), 400);
     }
 }

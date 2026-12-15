@@ -30,6 +30,7 @@ async fn test_shutdown_all_already_completed() {
                 name: "done-1".into(),
                 state: FlowState::Completed,
                 stages: Vec::new(),
+                streams: Vec::new(),
             },
         );
         guard.insert(
@@ -39,6 +40,7 @@ async fn test_shutdown_all_already_completed() {
                 name: "done-2".into(),
                 state: FlowState::Completed,
                 stages: Vec::new(),
+                streams: Vec::new(),
             },
         );
     }
@@ -60,6 +62,7 @@ async fn test_shutdown_cancelled_flows_counted() {
                 name: "cancelled-flow".into(),
                 state: FlowState::Cancelled,
                 stages: Vec::new(),
+                streams: Vec::new(),
             },
         );
     }
@@ -81,6 +84,7 @@ async fn test_shutdown_mixed_states() {
                 name: "completed".into(),
                 state: FlowState::Completed,
                 stages: Vec::new(),
+                streams: Vec::new(),
             },
         );
         guard.insert(
@@ -90,6 +94,7 @@ async fn test_shutdown_mixed_states() {
                 name: "cancelled".into(),
                 state: FlowState::Cancelled,
                 stages: Vec::new(),
+                streams: Vec::new(),
             },
         );
         guard.insert(
@@ -99,6 +104,7 @@ async fn test_shutdown_mixed_states() {
                 name: "failed".into(),
                 state: FlowState::Failed,
                 stages: Vec::new(),
+                streams: Vec::new(),
             },
         );
     }

@@ -268,6 +268,12 @@ impl std::fmt::Debug for Histogram {
 }
 
 /// Point-in-time snapshot of a histogram for percentile computation.
+///
+/// The [`Default`] snapshot is empty: no buckets and no observations. It
+/// stands in for a distribution that was not captured — a metrics snapshot
+/// restored from JSON, which does not carry bucket counts — and
+/// [`HistogramSnapshot::since`] treats it as a histogram nothing had been
+/// recorded into yet.
 #[derive(Clone, Debug)]
 pub struct HistogramSnapshot {
     /// Bucket upper boundaries.
@@ -328,12 +334,97 @@ impl HistogramSnapshot {
                 let within_bucket = cumulative - target;
                 let fraction = 1.0 - (within_bucket as f64 / count as f64);
                 let value = lower as f64 + fraction * (upper - lower) as f64;
-                return value as u64;
+                return self.clamp_to_observed(value as u64);
             }
         }
 
         // Should not reach here if total_count > 0.
         self.max
+    }
+
+    /// Bound an interpolated estimate by the values actually observed.
+    ///
+    /// Interpolation spreads a bucket's observations evenly between its
+    /// edges, so on its own it can report a value no observation had: one
+    /// 120 ns sample in the (100, 250] bucket made every percentile 250 ns,
+    /// and a p99.9 could exceed the maximum printed beside it. The true
+    /// percentile lies within `[min, max]`, so the estimate is clamped there.
+    ///
+    /// A snapshot taken while the first observation is being recorded can see
+    /// its bucket count before its min and max — the histogram updates them
+    /// in that order, with relaxed atomics — leaving `min > max`. There is
+    /// nothing to clamp to then, and the estimate is returned as it is.
+    #[inline]
+    fn clamp_to_observed(&self, value: u64) -> u64 {
+        if self.min <= self.max {
+            value.clamp(self.min, self.max)
+        } else {
+            value
+        }
+    }
+
+    /// The observations recorded after `earlier` was taken: this snapshot
+    /// minus `earlier`.
+    ///
+    /// Both must be snapshots of the same histogram, `earlier` taken first. It
+    /// is what lets a benchmark exclude its warmup from latency percentiles
+    /// the way it already excludes it from counters. An empty `earlier` (the
+    /// [`Default`] snapshot) has nothing to subtract, and the result is this
+    /// snapshot's observations.
+    ///
+    /// Bucket counts and the sum subtract exactly, and the total is the sum of
+    /// the windowed buckets, so percentiles are computed over the window's
+    /// observations alone. Its minimum and maximum are a different matter: the
+    /// histogram keeps only all-time extremes, which cannot be subtracted.
+    /// They are derived instead from the outermost buckets the window's
+    /// observations fell into, tightened by the all-time extremes. That is
+    /// exact whenever the window set a new all-time extreme — its largest
+    /// observation is then the histogram's largest, and the bucket holding it
+    /// is the window's last — and otherwise the edge of the window's outermost
+    /// bucket: a bound at the resolution of the buckets, which is the
+    /// resolution every percentile has.
+    ///
+    /// # COLD PATH — called when a measurement window closes.
+    #[must_use]
+    pub fn since(&self, earlier: &HistogramSnapshot) -> HistogramSnapshot {
+        debug_assert!(
+            earlier.counts.is_empty() || earlier.boundaries == self.boundaries,
+            "a histogram window needs two snapshots of the same histogram"
+        );
+
+        let counts: Vec<u64> = self
+            .counts
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| count.saturating_sub(earlier.counts.get(i).copied().unwrap_or(0)))
+            .collect();
+        let total_count = counts.iter().sum();
+
+        let first = counts.iter().position(|&count| count > 0);
+        let last = counts.iter().rposition(|&count| count > 0);
+        let (min, max) = match (first, last) {
+            (Some(first), Some(last)) => {
+                // Bucket `i` holds the values in `(boundaries[i - 1],
+                // boundaries[i]]`; the overflow bucket has no upper edge, so
+                // the all-time maximum bounds it.
+                let lower_edge = first
+                    .checked_sub(1)
+                    .map_or(0, |below| self.boundaries[below]);
+                let upper_edge = self.boundaries.get(last).copied().unwrap_or(self.max);
+                (lower_edge.max(self.min), upper_edge.min(self.max))
+            }
+            // An empty window reads as an empty histogram does.
+            _ => (u64::MAX, 0),
+        };
+
+        HistogramSnapshot {
+            boundaries: self.boundaries,
+            counts,
+            total_count,
+            sum: self.sum.saturating_sub(earlier.sum),
+            min,
+            max,
+        }
     }
 
     /// Compute mean from snapshot.
@@ -342,6 +433,21 @@ impl HistogramSnapshot {
             0.0
         } else {
             self.sum as f64 / self.total_count as f64
+        }
+    }
+}
+
+impl Default for HistogramSnapshot {
+    /// An empty snapshot: no buckets, no observations, and the extremes an
+    /// empty [`Histogram`] reports (`min` of `u64::MAX`, `max` of 0).
+    fn default() -> Self {
+        Self {
+            boundaries: &[],
+            counts: Vec::new(),
+            total_count: 0,
+            sum: 0,
+            min: u64::MAX,
+            max: 0,
         }
     }
 }
@@ -484,6 +590,169 @@ mod tests {
         }
 
         assert_eq!(h.count(), 8000);
+    }
+
+    #[test]
+    fn test_percentile_never_reports_a_value_outside_the_observed_range() {
+        // One observation of 120 lands in the (100, 500] bucket. Interpolation
+        // alone put every percentile at that bucket's upper edge, 500 — a
+        // latency nothing had.
+        let h = Histogram::new(TEST_BUCKETS);
+        h.record(120);
+        let snap = h.snapshot();
+        for p in [0.0, 50.0, 90.0, 99.0, 99.9, 100.0] {
+            assert_eq!(snap.percentile(p), 120, "p{p}");
+        }
+    }
+
+    #[test]
+    fn test_percentiles_stay_within_min_and_max() {
+        // Every observation sits in the low half of its bucket, so unclamped
+        // interpolation overshoots the maximum at the high percentiles.
+        let h = Histogram::new(TEST_BUCKETS);
+        for v in [11, 12, 13, 101, 102, 103] {
+            h.record(v);
+        }
+        let snap = h.snapshot();
+        let mut previous = 0;
+        for p in [0.0, 25.0, 50.0, 90.0, 99.0, 99.9, 100.0] {
+            let value = snap.percentile(p);
+            assert!(
+                (11..=103).contains(&value),
+                "p{p} = {value} lies outside the observed range"
+            );
+            assert!(value >= previous, "percentiles must not decrease");
+            previous = value;
+        }
+        assert_eq!(snap.percentile(100.0), 103);
+    }
+
+    #[test]
+    fn test_percentile_of_a_snapshot_racing_its_first_record_does_not_panic() {
+        // `record` bumps the bucket before min and max, so a snapshot can
+        // briefly see a count with the empty extremes. Clamping to
+        // `[u64::MAX, 0]` would panic; the estimate is returned unclamped.
+        let snap = HistogramSnapshot {
+            boundaries: TEST_BUCKETS,
+            counts: vec![0, 1, 0, 0, 0, 0],
+            total_count: 1,
+            sum: 25,
+            min: u64::MAX,
+            max: 0,
+        };
+        assert_eq!(snap.percentile(50.0), 50);
+    }
+
+    #[test]
+    fn test_default_snapshot_is_empty() {
+        let snap = HistogramSnapshot::default();
+        assert!(snap.counts.is_empty());
+        assert_eq!(snap.total_count, 0);
+        assert_eq!(snap.percentile(99.0), 0);
+        assert_eq!(snap.mean(), 0.0);
+    }
+
+    #[test]
+    fn test_since_counts_only_the_observations_after_the_earlier_snapshot() {
+        let h = Histogram::new(TEST_BUCKETS);
+        // Warmup: slow observations that must not reach the window.
+        for _ in 0..100 {
+            h.record(900);
+        }
+        let start = h.snapshot();
+        // The window: fast observations only.
+        for v in [20, 30, 40] {
+            h.record(v);
+        }
+        let window = h.snapshot().since(&start);
+
+        assert_eq!(window.total_count, 3);
+        assert_eq!(window.sum, 90);
+        assert_eq!(window.counts.iter().sum::<u64>(), 3);
+        assert!((window.mean() - 30.0).abs() < f64::EPSILON);
+        // Without windowing, p50 would be in the warmup's 900s.
+        assert!(window.percentile(50.0) <= 50, "{}", window.percentile(50.0));
+        assert!(window.percentile(99.0) <= 50, "{}", window.percentile(99.0));
+    }
+
+    #[test]
+    fn test_since_reports_exact_extremes_when_the_window_set_them() {
+        let h = Histogram::new(TEST_BUCKETS);
+        h.record(300);
+        let start = h.snapshot();
+        h.record(7); // a new all-time minimum, in the window
+        h.record(777); // a new all-time maximum, in the window
+        let window = h.snapshot().since(&start);
+
+        assert_eq!(window.min, 7);
+        assert_eq!(window.max, 777);
+        assert_eq!(window.percentile(100.0), 777);
+    }
+
+    #[test]
+    fn test_since_bounds_extremes_by_bucket_when_warmup_holds_them() {
+        let h = Histogram::new(TEST_BUCKETS);
+        h.record(2); // all-time minimum, in warmup
+        h.record(5_000); // all-time maximum, in warmup (overflow bucket)
+        let start = h.snapshot();
+        h.record(60); // (50, 100]
+        h.record(70); // (50, 100]
+        let window = h.snapshot().since(&start);
+
+        // The window's extremes are not the all-time ones; they are bounded by
+        // the edges of the only bucket the window touched.
+        assert_eq!(window.min, 50);
+        assert_eq!(window.max, 100);
+        for p in [0.0, 50.0, 99.9, 100.0] {
+            let value = window.percentile(p);
+            assert!((50..=100).contains(&value), "p{p} = {value}");
+        }
+    }
+
+    #[test]
+    fn test_since_bounds_the_overflow_bucket_by_the_all_time_maximum() {
+        let h = Histogram::new(TEST_BUCKETS);
+        h.record(9_000);
+        let start = h.snapshot();
+        h.record(4_000);
+        let window = h.snapshot().since(&start);
+
+        // 4 000 is a new all-time minimum, so the window's minimum is exact.
+        // The overflow bucket has no upper edge; the all-time maximum, set in
+        // warmup, is the tightest bound the histogram holds on the window's.
+        assert_eq!(window.min, 4_000);
+        assert_eq!(window.max, 9_000);
+    }
+
+    #[test]
+    fn test_since_an_empty_snapshot_is_the_whole_histogram() {
+        let h = Histogram::new(TEST_BUCKETS);
+        for v in [5, 25, 75] {
+            h.record(v);
+        }
+        let all = h.snapshot();
+        let window = all.since(&HistogramSnapshot::default());
+
+        assert_eq!(window.counts, all.counts);
+        assert_eq!(window.total_count, 3);
+        assert_eq!(window.sum, all.sum);
+        assert_eq!(window.min, 5);
+        assert_eq!(window.max, 75);
+    }
+
+    #[test]
+    fn test_since_with_nothing_recorded_in_between_is_empty() {
+        let h = Histogram::new(TEST_BUCKETS);
+        h.record(42);
+        let start = h.snapshot();
+        let window = h.snapshot().since(&start);
+
+        assert_eq!(window.total_count, 0);
+        assert_eq!(window.sum, 0);
+        assert_eq!(window.min, u64::MAX);
+        assert_eq!(window.max, 0);
+        assert_eq!(window.percentile(50.0), 0);
+        assert_eq!(window.mean(), 0.0);
     }
 
     #[test]

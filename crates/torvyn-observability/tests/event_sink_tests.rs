@@ -18,6 +18,7 @@ fn test_event_sink_noop_from_types() {
         100,
         InvocationStatus::Ok,
     );
+    sink.record_element_entered(FlowId::new(1));
     sink.record_element_transfer(FlowId::new(1), StreamId::new(1), 0, 5);
     sink.record_backpressure(FlowId::new(1), StreamId::new(1), true, 64, 1000);
     sink.record_copy(
@@ -67,7 +68,9 @@ fn test_event_sink_collector_records_to_metrics() {
     }
 
     let snap = collector.snapshot(FlowId::new(1)).unwrap();
-    assert_eq!(snap.elements_total, 100);
+    assert_eq!(snap.components[0].invocations, 100);
+    // Invocations are not elements: none entered through a source.
+    assert_eq!(snap.elements_total, 0);
     assert_eq!(snap.copies_total, 50);
     assert_eq!(snap.copy_bytes_total, 50 * 256);
 }
@@ -91,7 +94,7 @@ fn test_event_sink_100k_invocations() {
     }
 
     let snap = collector.snapshot(FlowId::new(1)).unwrap();
-    assert_eq!(snap.elements_total, 100_000);
+    assert_eq!(snap.components[0].invocations, 100_000);
 }
 
 #[test]
@@ -107,6 +110,7 @@ fn test_event_sink_off_level_zero_overhead() {
         .unwrap();
 
     for _ in 0..100_000 {
+        collector.record_element_entered(FlowId::new(1));
         collector.record_invocation(
             FlowId::new(1),
             ComponentId::new(1),
@@ -114,6 +118,7 @@ fn test_event_sink_off_level_zero_overhead() {
             100,
             InvocationStatus::Ok,
         );
+        collector.record_flow_latency(FlowId::new(1), 100);
     }
 
     let snap = collector.snapshot(FlowId::new(1)).unwrap();
@@ -121,6 +126,8 @@ fn test_event_sink_off_level_zero_overhead() {
         snap.elements_total, 0,
         "Off level should not record metrics"
     );
+    assert_eq!(snap.components[0].invocations, 0);
+    assert_eq!(snap.elements_delivered, 0);
 }
 
 #[test]
@@ -154,6 +161,7 @@ fn test_event_sink_error_counting() {
     );
 
     let snap = collector.snapshot(FlowId::new(1)).unwrap();
-    assert_eq!(snap.elements_total, 3);
+    assert_eq!(snap.components[0].invocations, 3);
+    assert_eq!(snap.components[0].errors, 2);
     assert_eq!(snap.errors_total, 2); // Error + Timeout
 }

@@ -86,12 +86,31 @@ pub trait EventSink: Send + Sync + 'static {
         reason: CopyReason,
     );
 
+    /// Record that a source produced an element, entering it into the flow.
+    ///
+    /// Called by the reactor once per element a source emits, before the
+    /// element is delivered downstream. This is what counts a flow's
+    /// elements: each is counted once, at entry, however many stages and
+    /// branches it then passes through. [`record_invocation`] cannot serve —
+    /// it fires once per stage per element, plus once for the source's final
+    /// pull that reports it is exhausted.
+    ///
+    /// The default is a no-op.
+    ///
+    /// # HOT PATH — called once per element a source emits.
+    ///
+    /// [`record_invocation`]: EventSink::record_invocation
+    fn record_element_entered(&self, flow_id: FlowId) {
+        let _ = flow_id;
+    }
+
     /// Record an element's end-to-end latency through the flow.
     ///
     /// Called by the reactor when a sink consumes an element, measured from the
     /// element's pipeline-entry timestamp (set at the source) to its
     /// consumption at the sink. Unlike per-component processing time, this is
-    /// the full journey — queueing plus every stage. The default is a no-op.
+    /// the full journey — queueing plus every stage. One call per element per
+    /// sink, so it also counts the flow's deliveries. The default is a no-op.
     ///
     /// # HOT PATH — called once per element delivered to a sink.
     fn record_flow_latency(&self, flow_id: FlowId, latency_ns: u64) {
@@ -252,6 +271,11 @@ impl<E: EventSink> EventSink for Arc<E> {
             copy_bytes,
             reason,
         );
+    }
+
+    #[inline]
+    fn record_element_entered(&self, flow_id: FlowId) {
+        (**self).record_element_entered(flow_id);
     }
 
     #[inline]
@@ -450,6 +474,13 @@ mod tests {
     }
 
     #[test]
+    fn test_noop_event_sink_optional_recorders_do_not_panic() {
+        let sink = NoopEventSink;
+        sink.record_element_entered(FlowId::new(1));
+        sink.record_flow_latency(FlowId::new(1), 1_000);
+    }
+
+    #[test]
     fn test_noop_event_sink_on_flow_start_default_does_not_panic() {
         let sink = NoopEventSink;
         sink.on_flow_start(
@@ -465,6 +496,8 @@ mod tests {
     #[derive(Default)]
     struct CountingSink {
         invocations: std::sync::atomic::AtomicU64,
+        elements_entered: std::sync::atomic::AtomicU64,
+        latencies_ns: std::sync::atomic::AtomicU64,
         registered_components: std::sync::atomic::AtomicU64,
         registered_streams: std::sync::atomic::AtomicU64,
     }
@@ -510,6 +543,16 @@ mod tests {
             _copy_bytes: u64,
             _reason: CopyReason,
         ) {
+        }
+
+        fn record_element_entered(&self, _flow_id: FlowId) {
+            self.elements_entered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn record_flow_latency(&self, _flow_id: FlowId, latency_ns: u64) {
+            self.latencies_ns
+                .fetch_add(latency_ns, std::sync::atomic::Ordering::Relaxed);
         }
 
         fn level(&self) -> ObservabilityLevel {
@@ -565,7 +608,15 @@ mod tests {
             InvocationStatus::Ok,
         );
 
+        EventSink::record_element_entered(&sink, FlowId::new(7));
+        EventSink::record_element_entered(&sink, FlowId::new(7));
+        EventSink::record_element_entered(&sink, FlowId::new(7));
+        EventSink::record_flow_latency(&sink, FlowId::new(7), 400);
+        EventSink::record_flow_latency(&sink, FlowId::new(7), 600);
+
         assert_eq!(sink.invocations.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.elements_entered.load(Ordering::Relaxed), 3);
+        assert_eq!(sink.latencies_ns.load(Ordering::Relaxed), 1_000);
         assert_eq!(sink.registered_components.load(Ordering::Relaxed), 3);
         assert_eq!(sink.registered_streams.load(Ordering::Relaxed), 2);
         assert_eq!(EventSink::level(&sink), ObservabilityLevel::Production);
