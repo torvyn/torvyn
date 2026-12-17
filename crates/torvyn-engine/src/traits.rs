@@ -212,6 +212,31 @@ pub trait ComponentInvoker: Send + Sync + 'static {
         element: StreamElement,
     ) -> Result<BackpressureSignal, ProcessError>;
 
+    /// Invoke a sink component's `complete` function.
+    ///
+    /// Tells a sink that no more elements will arrive, so that it can flush
+    /// whatever it has buffered. The reactor calls it once per sink, after the
+    /// sink's last `push`, when the flow ends without failing: its sources
+    /// completed, or it was stopped on request and its queues were drained.
+    ///
+    /// There is deliberately no default. A sink that batches its writes
+    /// delivers the last batch here and nowhere else, so an implementation
+    /// that did nothing — or a wrapping invoker that did not forward the call —
+    /// would compile, run every pipeline, and lose that batch while the flow
+    /// reported success.
+    ///
+    /// # COLD PATH — called once per sink, when its flow ends.
+    ///
+    /// # Errors
+    /// Returns the error the sink reported, or one saying why it could not be
+    /// called. The reactor fails the flow with it: elements the sink accepted
+    /// may not have reached their destination.
+    async fn invoke_complete(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+    ) -> Result<(), ProcessError>;
+
     /// Prepare an emitted payload to be delivered to `consumers` consumers.
     ///
     /// A stage whose output feeds several streams delivers each element to
@@ -295,8 +320,15 @@ pub trait ComponentInvoker: Send + Sync + 'static {
 
     /// Invoke a component's `lifecycle.teardown` function.
     ///
-    /// Called once per component during shutdown.
-    /// Per C02-10: failures are logged but do not prevent termination.
+    /// Called once per component when it leaves service: by the reactor when
+    /// the component's flow ends, whatever state it ended in, and by pipeline
+    /// instantiation when a later component fails to start. Components are
+    /// torn down in reverse topological order — sinks first — and, at the end
+    /// of a flow, after the sinks have been completed.
+    ///
+    /// Per C02-10: failures are logged but do not prevent termination. The
+    /// contract makes teardown best-effort, and both callers bound each call
+    /// by the component invocation timeout.
     ///
     /// # COLD PATH — called once at component shutdown.
     async fn invoke_teardown(&self, instance: &mut ComponentInstance, component_id: ComponentId);
@@ -338,6 +370,14 @@ impl<I: ComponentInvoker> ComponentInvoker for std::sync::Arc<I> {
         element: StreamElement,
     ) -> Result<BackpressureSignal, ProcessError> {
         (**self).invoke_push(instance, component_id, element).await
+    }
+
+    async fn invoke_complete(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        (**self).invoke_complete(instance, component_id).await
     }
 
     fn share_payload(
@@ -408,6 +448,7 @@ mod tests {
             pulls: std::sync::atomic::AtomicU64,
             processes: std::sync::atomic::AtomicU64,
             pushes: std::sync::atomic::AtomicU64,
+            completes: std::sync::Mutex<Vec<ComponentId>>,
             shares: std::sync::Mutex<Vec<(BufferHandle, u32)>>,
             inits: std::sync::atomic::AtomicU64,
             teardowns: std::sync::atomic::AtomicU64,
@@ -419,6 +460,7 @@ mod tests {
                     pulls: std::sync::atomic::AtomicU64::new(0),
                     processes: std::sync::atomic::AtomicU64::new(0),
                     pushes: std::sync::atomic::AtomicU64::new(0),
+                    completes: std::sync::Mutex::new(Vec::new()),
                     shares: std::sync::Mutex::new(Vec::new()),
                     inits: std::sync::atomic::AtomicU64::new(0),
                     teardowns: std::sync::atomic::AtomicU64::new(0),
@@ -458,6 +500,18 @@ mod tests {
                 self.pushes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(BackpressureSignal::Ready)
+            }
+
+            async fn invoke_complete(
+                &self,
+                _instance: &mut ComponentInstance,
+                component_id: ComponentId,
+            ) -> Result<(), ProcessError> {
+                self.completes
+                    .lock()
+                    .expect("test mutex")
+                    .push(component_id);
+                Err(ProcessError::Internal("could not flush".into()))
             }
 
             fn share_payload(
@@ -546,6 +600,15 @@ mod tests {
                     },
                 )
                 .await;
+            // The inner invoker's error must come back through the Arc, not
+            // be replaced by a default `Ok`.
+            let completed = invoker_via_arc
+                .invoke_complete(&mut instance, ComponentId::new(4))
+                .await;
+            assert_eq!(
+                completed,
+                Err(ProcessError::Internal("could not flush".into()))
+            );
             let shared = torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(7, 3));
             invoker_via_arc
                 .share_payload(
@@ -568,6 +631,11 @@ mod tests {
                 1
             );
             assert_eq!(inner.pushes.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                *inner.completes.lock().expect("test mutex"),
+                vec![ComponentId::new(4)],
+                "invoke_complete must reach the inner invoker with its component"
+            );
             assert_eq!(
                 *inner.shares.lock().expect("test mutex"),
                 vec![(shared, 3)],

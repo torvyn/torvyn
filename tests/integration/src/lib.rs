@@ -240,6 +240,17 @@ impl ComponentInvoker for TestInvoker {
         }
     }
 
+    async fn invoke_complete(
+        &self,
+        _instance: &mut ComponentInstance,
+        _component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        if self.should_error.load(Ordering::Acquire) {
+            return Err(ProcessError::Fatal("test error".into()));
+        }
+        Ok(())
+    }
+
     /// Synthetic payloads are never released by this invoker, so a handle can
     /// reach any number of consumers without being shared.
     fn share_payload(
@@ -480,6 +491,7 @@ pub mod real_wasm {
     use torvyn_reactor::coordinator::ReactorCoordinator;
     use torvyn_reactor::events::{ReactorCommand, ReactorEvent};
     use torvyn_reactor::handle::ReactorHandle;
+    use torvyn_reactor::FlowOutcome;
     use torvyn_resources::DefaultResourceManager;
     use torvyn_types::{
         BackpressureSignal, BufferHandle, ComponentId, FlowId, FlowState, NoopEventSink,
@@ -540,6 +552,31 @@ pub mod real_wasm {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Wait until the flow has ended and been reaped, then return how it
+    /// ended. Panics if that takes longer than `timeout`.
+    ///
+    /// Unlike [`await_flow_terminal`], which reports a flow reaped before it
+    /// was observed as `Completed`, this returns the outcome the reactor
+    /// recorded, so a flow that failed is seen to have failed.
+    pub async fn await_flow_outcome(
+        reactor: &ReactorHandle,
+        flow_id: FlowId,
+        timeout: Duration,
+    ) -> FlowOutcome {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while reactor.flow_state(flow_id).await.is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "flow {flow_id} was not reaped within {timeout:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reactor
+            .flow_outcome(flow_id)
+            .await
+            .unwrap_or_else(|| panic!("the reactor kept no outcome for flow {flow_id}"))
     }
 
     /// Wait until the sink has observed `expected` pushes, or panic on
@@ -659,6 +696,14 @@ pub mod real_wasm {
                 .await
         }
 
+        async fn invoke_complete(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+        ) -> Result<(), ProcessError> {
+            self.inner.invoke_complete(instance, component_id).await
+        }
+
         fn share_payload(
             &self,
             producer: &ComponentInstance,
@@ -686,19 +731,39 @@ pub mod real_wasm {
         }
     }
 
+    /// How a component's part in a flow ended, as the host saw it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Ending {
+        /// `sink.complete` was called on `sink`, which had by then received
+        /// `pushes` elements, and returned `Ok` if `ok`.
+        Completed {
+            /// The sink completed.
+            sink: ComponentId,
+            /// How many elements it had received when it was.
+            pushes: usize,
+            /// Whether `complete` returned `Ok`.
+            ok: bool,
+        },
+        /// `lifecycle.teardown` was called on the component.
+        TornDown(ComponentId),
+    }
+
     /// `ComponentInvoker` wrapper that records which component received
     /// each pushed element, before delegating to a wrapped
     /// [`WasmtimeInvoker`].
     ///
     /// [`RecordingInvoker`] watches one sink. A fanned-out flow has several,
     /// and what matters is that each of them received everything, so this
-    /// records `(sink, sequence)` for every push at every sink. Like
-    /// [`RecordingInvoker`], it is otherwise transparent — including
-    /// [`ComponentInvoker::share_payload`], which a wrapper that failed to
-    /// forward would turn into an early free on every fan-out.
+    /// records `(sink, sequence)` for every push at every sink. It also
+    /// records, in order, each [`Ending`]: every sink completed and every
+    /// component torn down. Like [`RecordingInvoker`], it is otherwise
+    /// transparent — including [`ComponentInvoker::share_payload`], which a
+    /// wrapper that failed to forward would turn into an early free on every
+    /// fan-out.
     pub struct EverySinkRecordingInvoker {
         inner: WasmtimeInvoker,
         pushes: Arc<Mutex<Vec<(ComponentId, u64)>>>,
+        endings: Mutex<Vec<Ending>>,
     }
 
     impl EverySinkRecordingInvoker {
@@ -708,7 +773,13 @@ pub mod real_wasm {
             Self {
                 inner: WasmtimeInvoker::new(),
                 pushes,
+                endings: Mutex::new(Vec::new()),
             }
+        }
+
+        /// Every sink completed and every component torn down, in order.
+        pub fn endings(&self) -> Vec<Ending> {
+            self.endings.lock().expect("endings mutex").clone()
         }
     }
 
@@ -748,6 +819,30 @@ pub mod real_wasm {
                 .await
         }
 
+        async fn invoke_complete(
+            &self,
+            instance: &mut ComponentInstance,
+            component_id: ComponentId,
+        ) -> Result<(), ProcessError> {
+            let result = self.inner.invoke_complete(instance, component_id).await;
+            let pushes = self
+                .pushes
+                .lock()
+                .expect("pushes mutex")
+                .iter()
+                .filter(|(sink, _)| *sink == component_id)
+                .count();
+            self.endings
+                .lock()
+                .expect("endings mutex")
+                .push(Ending::Completed {
+                    sink: component_id,
+                    pushes,
+                    ok: result.is_ok(),
+                });
+            result
+        }
+
         fn share_payload(
             &self,
             producer: &ComponentInstance,
@@ -771,6 +866,10 @@ pub mod real_wasm {
             instance: &mut ComponentInstance,
             component_id: ComponentId,
         ) {
+            self.endings
+                .lock()
+                .expect("endings mutex")
+                .push(Ending::TornDown(component_id));
             self.inner.invoke_teardown(instance, component_id).await
         }
     }

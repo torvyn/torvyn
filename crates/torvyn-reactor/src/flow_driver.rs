@@ -441,7 +441,6 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         }
 
         // === Draining phase ===
-        let drain_reason = self.cancellation.reason().cloned();
         self.emit_state_change(FlowState::Running, FlowState::Draining);
         self.state = FlowState::Draining;
 
@@ -456,6 +455,26 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
 
         debug!(flow_id = %self.flow_id, "entering drain phase");
         self.drain_queues().await;
+
+        // === Completion ===
+        // No element will reach a sink now, so each is told its stream is over
+        // and flushes what it holds — unless the flow is failing, in which case
+        // the stream did not complete and saying so would be false. A sink
+        // that cannot flush fails the flow: what it accepted may not have
+        // reached its destination.
+        let failing = self
+            .cancellation
+            .reason()
+            .is_some_and(CancellationReason::is_failure);
+        if !failing {
+            if let Some(failure) = self.complete_sinks().await {
+                self.cancellation.escalate(failure);
+            }
+        }
+
+        // === Teardown ===
+        // Every component releases what it holds, however the flow ended.
+        self.teardown_components().await;
 
         // === Compute final stats ===
         let total_duration = self.started_at.unwrap().elapsed();
@@ -473,7 +492,8 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         }
 
         // === Determine terminal state ===
-        let terminal_state = match &drain_reason {
+        // Read after completion, which can turn a graceful end into a failure.
+        let terminal_state = match self.cancellation.reason() {
             Some(CancellationReason::SourceComplete) => FlowState::Completed,
             Some(CancellationReason::OperatorRequest) => FlowState::Cancelled,
             Some(_) => FlowState::Failed,
@@ -521,15 +541,45 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         };
 
         let end = Instant::now();
+        let (start_ns, end_ns, status) =
+            self.record_invocation(stage_idx, component_id, start, end, &result);
+
+        if let Some(element_sequence) = self.current_element_sequence {
+            self.event_sink.record_element_span(
+                self.flow_id,
+                component_id,
+                element_sequence,
+                start_ns,
+                end_ns,
+                status,
+            );
+        }
+
+        result
+    }
+
+    /// Record one invocation of a stage's component, in the driver's own
+    /// metrics and with the event sink, and return the epoch timestamps and
+    /// status it was recorded with.
+    ///
+    /// # HOT PATH — called once per invocation.
+    #[inline]
+    fn record_invocation(
+        &mut self,
+        stage_idx: usize,
+        component_id: ComponentId,
+        start: Instant,
+        end: Instant,
+        result: &Result<(), FlowError>,
+    ) -> (u64, u64, InvocationStatus) {
         let duration = end.saturating_duration_since(start);
-        let is_error = result.is_err();
-        self.component_metrics[stage_idx].record_invocation(duration, is_error);
+        self.component_metrics[stage_idx].record_invocation(duration, result.is_err());
 
         // Record what the component actually returned. Every error used to be
         // filed as `Internal` regardless of variant, which collapsed the
         // five-category error model into one: a malformed input and a runtime
         // bug were indistinguishable in metrics and in traces.
-        let status = match &result {
+        let status = match result {
             Ok(()) => InvocationStatus::Ok,
             Err(flow_err) => InvocationStatus::Error(flow_err.kind()),
         };
@@ -544,18 +594,96 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         self.event_sink
             .record_invocation(self.flow_id, component_id, start_ns, end_ns, status);
 
-        if let Some(element_sequence) = self.current_element_sequence {
-            self.event_sink.record_element_span(
-                self.flow_id,
-                component_id,
-                element_sequence,
-                start_ns,
-                end_ns,
-                status,
-            );
+        (start_ns, end_ns, status)
+    }
+
+    /// Tell every sink that its stream is over, so that it flushes what it
+    /// has buffered.
+    ///
+    /// Called once, when the flow is ending without failing and its queues
+    /// have drained, so no element reaches a sink after it. Every sink is
+    /// completed, in topological order, even after one fails: one sink's
+    /// failed flush is no reason to discard what another holds. The first
+    /// failure is returned, as the reason the flow failed.
+    ///
+    /// Each call is an invocation of the sink like any other — timed, bounded
+    /// by the component invocation timeout, and recorded — but it carries no
+    /// element, so it has no element span.
+    ///
+    /// # COLD PATH — once per flow.
+    async fn complete_sinks(&mut self) -> Option<CancellationReason> {
+        let timeout = self.timeouts.component_invocation_timeout;
+        let mut first_failure = None;
+
+        for stage_idx in self.topology.topological_order() {
+            if self.topology.stages[stage_idx].role != ComponentRole::Sink {
+                continue;
+            }
+            let component_id = self.topology.stages[stage_idx].component_id;
+
+            let start = Instant::now();
+            let completion = tokio::time::timeout(
+                timeout,
+                self.invoker
+                    .invoke_complete(&mut self.instances[stage_idx], component_id),
+            )
+            .await;
+            let result = match completion {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(FlowError::ComponentError {
+                    component: component_id,
+                    error,
+                }),
+                Err(_) => Err(FlowError::ComponentTimeout {
+                    component: component_id,
+                    timeout,
+                }),
+            };
+            self.record_invocation(stage_idx, component_id, start, Instant::now(), &result);
+
+            if let Err(flow_err) = result {
+                error!(
+                    flow_id = %self.flow_id,
+                    component = %component_id,
+                    error = %flow_err,
+                    "sink failed to complete its stream"
+                );
+                first_failure.get_or_insert_with(|| cancellation_reason(&flow_err, component_id));
+            }
         }
 
-        result
+        first_failure
+    }
+
+    /// Run every component's `lifecycle.teardown`, in reverse topological
+    /// order — sinks first, the reverse of the order the components were
+    /// initialized in.
+    ///
+    /// Called once, as the flow ends, whatever it ended in: a component
+    /// releases what it holds whether or not the flow succeeded. Teardown is
+    /// best-effort, as the contract says. A failure is the invoker's to log,
+    /// and a component that does not return within the component invocation
+    /// timeout is abandoned so that the flow can end; neither changes how the
+    /// flow ended. Like `lifecycle.init`, it is not counted as an invocation.
+    ///
+    /// # COLD PATH — once per flow.
+    async fn teardown_components(&mut self) {
+        let timeout = self.timeouts.component_invocation_timeout;
+
+        for stage_idx in self.topology.topological_order().into_iter().rev() {
+            let component_id = self.topology.stages[stage_idx].component_id;
+            let teardown = self
+                .invoker
+                .invoke_teardown(&mut self.instances[stage_idx], component_id);
+            if tokio::time::timeout(timeout, teardown).await.is_err() {
+                warn!(
+                    flow_id = %self.flow_id,
+                    component = %component_id,
+                    timeout = ?timeout,
+                    "component teardown did not return in time; abandoning it"
+                );
+            }
+        }
     }
 
     /// Execute a source pull.
@@ -1121,7 +1249,30 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                 .next_ready_stage(&self.topology, &self.streams, &self.stream_index)
             {
                 Some(execution) => {
-                    let _ = self.execute_stage(&execution).await;
+                    // A component that fails while the flow drains fails the
+                    // flow, under the same policy as while it ran. Its error
+                    // used to be discarded, so a flow stopped on request was
+                    // reported as cancelled whatever happened as it drained.
+                    // Draining goes on: the other branches still deliver what
+                    // they hold.
+                    if let Err(flow_err) = self.execute_stage(&execution).await {
+                        if matches!(self.error_policy, ErrorPolicy::FailFast) {
+                            error!(
+                                flow_id = %self.flow_id,
+                                error = %flow_err,
+                                "FailFast: component failed while the flow drained"
+                            );
+                            self.cancellation
+                                .escalate(cancellation_reason(&flow_err, execution.component_id));
+                        } else {
+                            warn!(
+                                flow_id = %self.flow_id,
+                                error = %flow_err,
+                                policy = %self.error_policy,
+                                "element error while draining handled by policy"
+                            );
+                        }
+                    }
                     tokio::task::yield_now().await;
                 }
                 None => break, // Nothing left to process
@@ -1172,6 +1323,21 @@ mod tests {
 
     // -- Test invoker that doesn't need private fields --
 
+    /// A call the driver made into a component, as the test invoker saw it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Call {
+        Push(ComponentId),
+        Complete(ComponentId),
+        Teardown(ComponentId),
+    }
+
+    /// How a sink's `complete` behaves when it does not simply succeed.
+    #[derive(Clone, Debug)]
+    enum Completion {
+        Fail(ProcessError),
+        Hang,
+    }
+
     /// A test invoker that produces a finite number of elements from the
     /// source, does passthrough processing, and accepts all sink pushes.
     struct TestInvoker {
@@ -1189,6 +1355,13 @@ mod tests {
         /// release are different promises, and a mechanism that only ever sent
         /// one of them would still be broken.
         backpressure: std::sync::Mutex<Vec<(ComponentId, BackpressureSignal)>>,
+        /// Pushes, completions and teardowns, in the order the driver made
+        /// them.
+        calls: std::sync::Mutex<Vec<Call>>,
+        /// Sinks whose `complete` does not succeed, and what it does instead.
+        completions: std::sync::Mutex<std::collections::HashMap<ComponentId, Completion>>,
+        /// Whether `teardown` never returns.
+        teardown_hangs: AtomicBool,
     }
 
     impl TestInvoker {
@@ -1199,6 +1372,59 @@ mod tests {
                 should_error: AtomicBool::new(false),
                 error: std::sync::Mutex::new(ProcessError::Fatal("test error".into())),
                 backpressure: std::sync::Mutex::new(Vec::new()),
+                calls: std::sync::Mutex::new(Vec::new()),
+                completions: std::sync::Mutex::new(std::collections::HashMap::new()),
+                teardown_hangs: AtomicBool::new(false),
+            }
+        }
+
+        /// This invoker, with `sink`'s `complete` behaving as `completion`.
+        fn completing(self, sink: u64, completion: Completion) -> Self {
+            self.completions
+                .lock()
+                .expect("test mutex")
+                .insert(ComponentId::new(sink), completion);
+            self
+        }
+
+        /// This invoker, with every component's `teardown` never returning.
+        fn hanging_in_teardown(self) -> Self {
+            self.teardown_hangs.store(true, Ordering::Release);
+            self
+        }
+
+        /// Every push, completion and teardown, in order.
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().expect("test mutex").clone()
+        }
+
+        /// The completions and teardowns alone, in order.
+        fn lifecycle(&self) -> Vec<Call> {
+            self.calls()
+                .into_iter()
+                .filter(|call| !matches!(call, Call::Push(_)))
+                .collect()
+        }
+
+        /// How many elements reached sinks.
+        fn pushes(&self) -> usize {
+            self.calls()
+                .iter()
+                .filter(|call| matches!(call, Call::Push(_)))
+                .count()
+        }
+
+        /// Whether every push came before the first completion.
+        fn completed_after_every_push(&self) -> bool {
+            let calls = self.calls();
+            let last_push = calls.iter().rposition(|call| matches!(call, Call::Push(_)));
+            let first_complete = calls
+                .iter()
+                .position(|call| matches!(call, Call::Complete(_)));
+            match (last_push, first_complete) {
+                (Some(push), Some(complete)) => push < complete,
+                (None, Some(_)) => true,
+                (_, None) => false,
             }
         }
 
@@ -1265,13 +1491,39 @@ mod tests {
         async fn invoke_push(
             &self,
             _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
+            component_id: ComponentId,
             _element: StreamElement,
         ) -> Result<BackpressureSignal, ProcessError> {
+            self.calls
+                .lock()
+                .expect("test mutex")
+                .push(Call::Push(component_id));
             if self.should_error.load(Ordering::Acquire) {
                 return Err(self.current_error());
             }
             Ok(BackpressureSignal::Ready)
+        }
+
+        async fn invoke_complete(
+            &self,
+            _instance: &mut ComponentInstance,
+            component_id: ComponentId,
+        ) -> Result<(), ProcessError> {
+            self.calls
+                .lock()
+                .expect("test mutex")
+                .push(Call::Complete(component_id));
+            let completion = self
+                .completions
+                .lock()
+                .expect("test mutex")
+                .get(&component_id)
+                .cloned();
+            match completion {
+                None => Ok(()),
+                Some(Completion::Fail(error)) => Err(error),
+                Some(Completion::Hang) => std::future::pending().await,
+            }
         }
 
         /// Synthetic payloads are never released by this invoker, so a handle can
@@ -1310,8 +1562,15 @@ mod tests {
         async fn invoke_teardown(
             &self,
             _instance: &mut ComponentInstance,
-            _component_id: ComponentId,
+            component_id: ComponentId,
         ) {
+            self.calls
+                .lock()
+                .expect("test mutex")
+                .push(Call::Teardown(component_id));
+            if self.teardown_hangs.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -2135,10 +2394,12 @@ mod tests {
 
             assert_eq!(sink.elements_entered.load(Ordering::Relaxed), ELEMENTS);
             assert_eq!(sink.deliveries.load(Ordering::Relaxed), ELEMENTS);
-            // What used to be reported as the element count.
+            // What used to be reported as the element count: one invocation
+            // per stage per element, the source's final empty pull, and the
+            // sink's `complete`.
             assert_eq!(
                 sink.invocations.lock().expect("invocations mutex").len() as u64,
-                stages * ELEMENTS + 1,
+                stages * ELEMENTS + 2,
             );
         }
     }
@@ -2428,5 +2689,496 @@ mod tests {
                 index.outputs[stage_idx]
             );
         }
+    }
+
+    // -- End of stream: `sink.complete` and `lifecycle.teardown` --
+
+    /// Run `topology` with `invoker` until it ends, and return how it ended.
+    ///
+    /// `configure` adjusts the flow's configuration first; `cancellation` is
+    /// the token the driver watches, so a test can cancel the flow through it.
+    async fn run_to_end(
+        flow_id: u64,
+        topology: FlowTopology,
+        invoker: &Arc<TestInvoker>,
+        configure: impl FnOnce(&mut FlowConfig),
+        cancellation: FlowCancellation,
+    ) -> (FlowState, Option<CancellationReason>, FlowCompletionStats) {
+        topology.validate().unwrap();
+        let flow_id = FlowId::new(flow_id);
+        let mut config = FlowConfig::default_with_topology(topology.clone());
+        configure(&mut config);
+        let (event_tx, _event_rx) = mpsc::channel(1024);
+        let driver = FlowDriver::new(
+            flow_id,
+            config,
+            make_instances(&topology).await,
+            make_streams(&topology, flow_id),
+            Arc::clone(invoker),
+            NoopEventSink,
+            cancellation.clone(),
+            event_tx,
+        );
+        let (_, state, stats) = driver.run().await;
+        (state, cancellation.reason().cloned(), stats)
+    }
+
+    fn three_stage() -> FlowTopology {
+        FlowTopology {
+            stages: vec![source_stage(1), processor_stage(2), sink_stage(3)],
+            connections: vec![conn(0, 1), conn(1, 2)],
+        }
+    }
+
+    /// The contract's end of stream. A sink is told its stream is over once,
+    /// after its last element — that is where a sink that batches its writes
+    /// delivers the last batch — and then every component is torn down,
+    /// sinks first. The runtime used to do neither: the driver drained its
+    /// queues and returned, and the components were dropped without a word.
+    #[tokio::test]
+    async fn a_completed_flow_completes_its_sink_then_tears_every_component_down() {
+        const ELEMENTS: u64 = 50;
+        let invoker = Arc::new(TestInvoker::new(ELEMENTS));
+
+        let (state, reason, stats) =
+            run_to_end(40, three_stage(), &invoker, |_| {}, FlowCancellation::new()).await;
+
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(reason, Some(CancellationReason::SourceComplete));
+        assert_eq!(invoker.pushes() as u64, ELEMENTS);
+        assert!(
+            invoker.completed_after_every_push(),
+            "{:?}",
+            invoker.calls()
+        );
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+        // `complete` is an invocation of the sink, like each `push`.
+        let sink = &stats.component_stats[&ComponentId::new(3)];
+        assert_eq!(sink.invocations, ELEMENTS + 1);
+        assert_eq!(sink.errors, 0);
+    }
+
+    /// Every sink of a fan-out is completed, and each only once.
+    #[tokio::test]
+    async fn every_sink_of_a_fan_out_is_completed_once() {
+        let invoker = Arc::new(TestInvoker::new(10));
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2), sink_stage(3)],
+            connections: vec![conn(0, 1), conn(0, 2)],
+        };
+
+        let (state, _, _) =
+            run_to_end(41, topology, &invoker, |_| {}, FlowCancellation::new()).await;
+
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(invoker.pushes(), 20, "each element reaches both sinks");
+        assert!(
+            invoker.completed_after_every_push(),
+            "{:?}",
+            invoker.calls()
+        );
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(2)),
+                Call::Complete(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// Teardown follows the flow's topology, not the order its stages were
+    /// listed in: a manifest may name its sink first, and the sink is still
+    /// torn down before the source that fed it.
+    #[tokio::test]
+    async fn teardown_order_is_reverse_topological_whatever_the_stage_order() {
+        let invoker = Arc::new(TestInvoker::new(5));
+        let topology = FlowTopology {
+            stages: vec![sink_stage(1), source_stage(2)],
+            connections: vec![conn(1, 0)],
+        };
+
+        let (state, _, _) =
+            run_to_end(42, topology, &invoker, |_| {}, FlowCancellation::new()).await;
+
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(1)),
+                Call::Teardown(ComponentId::new(1)),
+                Call::Teardown(ComponentId::new(2)),
+            ]
+        );
+    }
+
+    /// A sink that cannot flush has not delivered what it accepted, so the
+    /// flow failed — and says which sink, and why.
+    #[tokio::test]
+    async fn a_sink_that_cannot_complete_fails_the_flow() {
+        let error = ProcessError::Internal("disk full".into());
+        let invoker = Arc::new(TestInvoker::new(8).completing(3, Completion::Fail(error.clone())));
+
+        let (state, reason, stats) =
+            run_to_end(43, three_stage(), &invoker, |_| {}, FlowCancellation::new()).await;
+
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            reason,
+            Some(CancellationReason::DownstreamError {
+                component: ComponentId::new(3),
+                error,
+            })
+        );
+        let sink = &stats.component_stats[&ComponentId::new(3)];
+        assert_eq!(sink.errors, 1, "the failed flush is the sink's error");
+        // A failed flush does not excuse the components from teardown.
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// One sink's failed flush is no reason to discard what another holds:
+    /// every sink is completed, and the flow fails with the first failure.
+    #[tokio::test]
+    async fn every_sink_is_completed_even_after_one_fails() {
+        let invoker = Arc::new(
+            TestInvoker::new(4)
+                .completing(2, Completion::Fail(ProcessError::Fatal("first".into())))
+                .completing(3, Completion::Fail(ProcessError::Fatal("second".into()))),
+        );
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2), sink_stage(3)],
+            connections: vec![conn(0, 1), conn(0, 2)],
+        };
+
+        let (state, reason, _) =
+            run_to_end(44, topology, &invoker, |_| {}, FlowCancellation::new()).await;
+
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            reason,
+            Some(CancellationReason::DownstreamError {
+                component: ComponentId::new(2),
+                error: ProcessError::Fatal("first".into()),
+            })
+        );
+        let completed: Vec<Call> = invoker
+            .lifecycle()
+            .into_iter()
+            .filter(|call| matches!(call, Call::Complete(_)))
+            .collect();
+        assert_eq!(
+            completed,
+            vec![
+                Call::Complete(ComponentId::new(2)),
+                Call::Complete(ComponentId::new(3))
+            ]
+        );
+    }
+
+    /// `complete` is bounded like any other invocation. A sink that never
+    /// returns from it missed its deadline, and the flow ends anyway.
+    #[tokio::test]
+    async fn a_sink_that_never_completes_misses_its_deadline() {
+        let invoker = Arc::new(TestInvoker::new(3).completing(2, Completion::Hang));
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2)],
+            connections: vec![conn(0, 1)],
+        };
+
+        let started = Instant::now();
+        let (state, reason, _) = run_to_end(
+            45,
+            topology,
+            &invoker,
+            |config| config.timeouts.component_invocation_timeout = Duration::from_millis(50),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            reason,
+            Some(CancellationReason::DownstreamError {
+                component: ComponentId::new(2),
+                error: ProcessError::DeadlineExceeded,
+            })
+        );
+        // The hung sink is still torn down, and so is the source.
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// Teardown is best-effort: a component that never returns from it is
+    /// abandoned after the invocation timeout, the next is still torn down,
+    /// and the flow keeps the end it had.
+    #[tokio::test]
+    async fn a_component_that_never_finishes_teardown_is_abandoned() {
+        let invoker = Arc::new(TestInvoker::new(3).hanging_in_teardown());
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2)],
+            connections: vec![conn(0, 1)],
+        };
+
+        let started = Instant::now();
+        let (state, reason, _) = run_to_end(
+            46,
+            topology,
+            &invoker,
+            |config| config.timeouts.component_invocation_timeout = Duration::from_millis(50),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(reason, Some(CancellationReason::SourceComplete));
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// A flow stopped on request drains its queues, and nothing more will
+    /// reach its sinks: they are completed. A source that never ends — the
+    /// streaming case — only ever stops this way, so without this its sinks
+    /// would never be told to flush.
+    #[tokio::test]
+    async fn a_flow_stopped_on_request_completes_its_sinks() {
+        let invoker = Arc::new(TestInvoker::new(u64::MAX));
+        let cancellation = FlowCancellation::new();
+        let stopper = cancellation.clone();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stopper.cancel(CancellationReason::OperatorRequest);
+        });
+
+        let (state, reason, _) =
+            run_to_end(47, three_stage(), &invoker, |_| {}, cancellation).await;
+        stop.await.unwrap();
+
+        assert_eq!(state, FlowState::Cancelled);
+        assert_eq!(reason, Some(CancellationReason::OperatorRequest));
+        assert!(invoker.pushes() > 0, "the flow ran before it was stopped");
+        assert!(
+            invoker.completed_after_every_push(),
+            "{:?}",
+            invoker.lifecycle()
+        );
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// A flow stopped on request whose sink then cannot flush did not end
+    /// as asked: it failed, and the sink's error is the reason it reports.
+    #[tokio::test]
+    async fn a_failed_flush_while_stopping_on_request_fails_the_flow() {
+        let error = ProcessError::Internal("connection reset".into());
+        let invoker =
+            Arc::new(TestInvoker::new(u64::MAX).completing(3, Completion::Fail(error.clone())));
+        let cancellation = FlowCancellation::new();
+        let stopper = cancellation.clone();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stopper.cancel(CancellationReason::OperatorRequest);
+        });
+
+        let (state, reason, _) =
+            run_to_end(48, three_stage(), &invoker, |_| {}, cancellation).await;
+        stop.await.unwrap();
+
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            reason,
+            Some(CancellationReason::DownstreamError {
+                component: ComponentId::new(3),
+                error,
+            })
+        );
+    }
+
+    /// A flow that failed did not complete, and its sinks are not told it
+    /// did: a sink that commits on `complete` would otherwise commit a
+    /// partial result. Every component is still torn down, and the failure
+    /// that ended the flow is the one it reports.
+    #[tokio::test]
+    async fn a_failed_flow_tears_down_without_completing_its_sinks() {
+        let error = ProcessError::InvalidInput("bad record".into());
+        let invoker = Arc::new(TestInvoker::failing_with(error.clone()));
+
+        let (state, reason, _) =
+            run_to_end(49, three_stage(), &invoker, |_| {}, FlowCancellation::new()).await;
+
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            reason,
+            Some(CancellationReason::DownstreamError {
+                component: ComponentId::new(1),
+                error,
+            })
+        );
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Teardown(ComponentId::new(3)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// A flow that missed its deadline failed too: no completion, but
+    /// teardown.
+    #[tokio::test]
+    async fn a_flow_past_its_deadline_tears_down_without_completing() {
+        let invoker = Arc::new(TestInvoker::new(u64::MAX));
+        let flow_id = FlowId::new(50);
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2)],
+            connections: vec![conn(0, 1)],
+        };
+        topology.validate().unwrap();
+
+        // No demand, so the flow waits — which is where the driver checks its
+        // deadline.
+        let mut streams = make_streams(&topology, flow_id);
+        streams[0].demand = 0;
+        let mut config = FlowConfig::default_with_topology(topology.clone());
+        config.timeouts.flow_deadline = Some(Duration::from_millis(30));
+        let cancellation = FlowCancellation::new();
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let driver = FlowDriver::new(
+            flow_id,
+            config,
+            make_instances(&topology).await,
+            streams,
+            Arc::clone(&invoker),
+            NoopEventSink,
+            cancellation.clone(),
+            event_tx,
+        );
+
+        let (_, state, _) = driver.run().await;
+        let reason = cancellation.reason().cloned();
+
+        assert_eq!(state, FlowState::Failed);
+        assert!(
+            matches!(reason, Some(CancellationReason::Timeout { .. })),
+            "{reason:?}"
+        );
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// A sink that fails while a stopped flow drains fails the flow, and is
+    /// not told that its stream completed. Its error used to be discarded, and
+    /// the flow reported as cancelled.
+    #[tokio::test]
+    async fn a_sink_failing_while_the_flow_drains_fails_it() {
+        const QUEUED: u64 = 3;
+        let invoker = Arc::new(TestInvoker::failing_with(ProcessError::Internal(
+            "disk full".into(),
+        )));
+        let flow_id = FlowId::new(51);
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2)],
+            connections: vec![conn(0, 1)],
+        };
+        topology.validate().unwrap();
+
+        // Elements already queued for the sink when the flow is stopped, from
+        // a source that has finished, so draining has only the sink to run.
+        let mut streams = make_streams(&topology, flow_id);
+        streams[0].producer_complete = true;
+        for k in 0..QUEUED {
+            let queued = streams[0].queue.push(StreamElementRef {
+                sequence: k,
+                origin_sequence: k,
+                buffer_handle: BufferHandle::new(ResourceId::new(k as u32, 0)),
+                meta: ElementMeta::new(k, 0, String::new()),
+                enqueued_at: Instant::now(),
+            });
+            assert!(matches!(queued, PushResult::Ok));
+        }
+        let cancellation = FlowCancellation::new();
+        cancellation.cancel(CancellationReason::OperatorRequest);
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let driver = FlowDriver::new(
+            flow_id,
+            FlowConfig::default_with_topology(topology.clone()),
+            make_instances(&topology).await,
+            streams,
+            Arc::clone(&invoker),
+            NoopEventSink,
+            cancellation.clone(),
+            event_tx,
+        );
+
+        let (_, state, _) = driver.run().await;
+
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            cancellation.reason(),
+            Some(&CancellationReason::DownstreamError {
+                component: ComponentId::new(2),
+                error: ProcessError::Internal("disk full".into()),
+            })
+        );
+        assert_eq!(invoker.pushes(), QUEUED as usize, "draining went on");
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
     }
 }

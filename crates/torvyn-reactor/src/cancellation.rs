@@ -3,6 +3,12 @@
 //! Per Doc 04 §6.2 and DI-10: implements a cancellation token using
 //! `Arc<AtomicBool>` + `tokio::sync::Notify` with an
 //! `Arc<OnceLock<CancellationReason>>` to carry the reason.
+//!
+//! The first reason recorded is kept, with one exception: a flow stopping
+//! without failing can still fail on its way out — a component can fail as
+//! the flow drains, or a sink be unable to flush — and
+//! [`FlowCancellation::escalate`] records that failure in place of the
+//! graceful reason.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -62,6 +68,19 @@ impl std::fmt::Display for CancellationReason {
     }
 }
 
+impl CancellationReason {
+    /// Whether this reason is a failure, rather than one of the two ways a
+    /// flow ends without failing: its sources completed, or it was asked to
+    /// stop.
+    ///
+    /// A flow that ends for a failure terminates `Failed`; the other two end
+    /// it `Completed` and `Cancelled`.
+    #[must_use]
+    pub fn is_failure(&self) -> bool {
+        !matches!(self, Self::SourceComplete | Self::OperatorRequest)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FlowCancellation
 // ---------------------------------------------------------------------------
@@ -74,6 +93,9 @@ struct CancellationInner {
     notify: Notify,
     /// The reason for cancellation (set once).
     reason: OnceLock<CancellationReason>,
+    /// A failure that ended the flow after it had begun stopping without
+    /// failing (set once, and only over a graceful `reason`).
+    escalation: OnceLock<CancellationReason>,
 }
 
 /// Cancellation token for a flow, with reason tracking.
@@ -83,6 +105,8 @@ struct CancellationInner {
 ///
 /// # Invariants
 /// - `cancel()` can be called multiple times; only the first reason is recorded.
+/// - `escalate()` replaces a graceful first reason with a failure, once. A
+///   failure is never replaced.
 /// - `is_cancelled()` is safe to call from any task.
 #[derive(Clone)]
 pub struct FlowCancellation {
@@ -99,6 +123,7 @@ impl FlowCancellation {
                 cancelled: AtomicBool::new(false),
                 notify: Notify::new(),
                 reason: OnceLock::new(),
+                escalation: OnceLock::new(),
             }),
         }
     }
@@ -114,6 +139,40 @@ impl FlowCancellation {
         self.inner.notify.notify_waiters();
     }
 
+    /// Record a failure that ended a flow which was already stopping without
+    /// failing.
+    ///
+    /// A flow stopping because its sources completed, or because it was asked
+    /// to, still has work to do on the way out: it delivers what is still in
+    /// flight, and its sinks flush what they have buffered. Either can fail.
+    /// When one does, the failure is how the flow ended, and
+    /// [`reason`](Self::reason) reports it in place of the graceful reason. A
+    /// failure already recorded is kept — it is the root cause, and anything
+    /// after it a consequence — and so is the first escalation.
+    ///
+    /// On a token not yet cancelled, and for a `reason` that is not a failure,
+    /// this is [`cancel`](Self::cancel).
+    ///
+    /// # COLD PATH — called only while a flow ends.
+    pub fn escalate(&self, reason: CancellationReason) {
+        if !reason.is_failure() {
+            self.cancel(reason);
+            return;
+        }
+        if let Err(failure) = self.inner.reason.set(reason) {
+            let graceful = self
+                .inner
+                .reason
+                .get()
+                .is_some_and(|recorded| !recorded.is_failure());
+            if graceful {
+                let _ = self.inner.escalation.set(failure);
+            }
+        }
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
     /// Returns `true` if the flow has been cancelled.
     ///
     /// # HOT PATH — checked at the top of every flow driver iteration.
@@ -122,9 +181,14 @@ impl FlowCancellation {
         self.inner.cancelled.load(Ordering::Acquire)
     }
 
-    /// Returns the cancellation reason, if cancelled.
+    /// Returns the cancellation reason, if cancelled: the first reason
+    /// recorded, or the failure that [`escalate`](Self::escalate) recorded
+    /// over it.
     pub fn reason(&self) -> Option<&CancellationReason> {
-        self.inner.reason.get()
+        self.inner
+            .escalation
+            .get()
+            .or_else(|| self.inner.reason.get())
     }
 
     /// Returns a future that completes when the token is cancelled.
@@ -159,7 +223,7 @@ impl std::fmt::Debug for FlowCancellation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlowCancellation")
             .field("is_cancelled", &self.is_cancelled())
-            .field("reason", &self.inner.reason.get())
+            .field("reason", &self.reason())
             .finish()
     }
 }
@@ -239,5 +303,110 @@ mod tests {
         cancel.cancel(CancellationReason::OperatorRequest);
         let result = handle.await.unwrap();
         assert!(result);
+    }
+
+    fn sink_failure() -> CancellationReason {
+        CancellationReason::DownstreamError {
+            component: ComponentId::new(3),
+            error: ProcessError::Internal("could not flush".into()),
+        }
+    }
+
+    #[test]
+    fn test_only_completion_and_operator_requests_are_not_failures() {
+        assert!(!CancellationReason::SourceComplete.is_failure());
+        assert!(!CancellationReason::OperatorRequest.is_failure());
+        assert!(CancellationReason::Timeout {
+            elapsed: Duration::from_secs(1)
+        }
+        .is_failure());
+        assert!(sink_failure().is_failure());
+        assert!(CancellationReason::ResourceExhaustion {
+            detail: "fuel".into()
+        }
+        .is_failure());
+    }
+
+    /// A flow whose sources completed, and whose sink then failed to flush,
+    /// ended in that failure.
+    #[test]
+    fn test_escalate_replaces_source_completion() {
+        let cancel = FlowCancellation::new();
+        cancel.cancel(CancellationReason::SourceComplete);
+        cancel.escalate(sink_failure());
+        assert_eq!(cancel.reason(), Some(&sink_failure()));
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn test_escalate_replaces_an_operator_request() {
+        let cancel = FlowCancellation::new();
+        cancel.cancel(CancellationReason::OperatorRequest);
+        cancel.escalate(sink_failure());
+        assert_eq!(cancel.reason(), Some(&sink_failure()));
+    }
+
+    /// The first failure is the root cause; a later one is its consequence.
+    #[test]
+    fn test_escalate_keeps_a_failure_already_recorded() {
+        let root = CancellationReason::Timeout {
+            elapsed: Duration::from_secs(2),
+        };
+        let cancel = FlowCancellation::new();
+        cancel.cancel(root.clone());
+        cancel.escalate(sink_failure());
+        assert_eq!(cancel.reason(), Some(&root));
+    }
+
+    #[test]
+    fn test_only_the_first_escalation_is_kept() {
+        let second = CancellationReason::ResourceExhaustion {
+            detail: "fuel".into(),
+        };
+        let cancel = FlowCancellation::new();
+        cancel.cancel(CancellationReason::SourceComplete);
+        cancel.escalate(sink_failure());
+        cancel.escalate(second);
+        assert_eq!(cancel.reason(), Some(&sink_failure()));
+    }
+
+    #[test]
+    fn test_escalate_on_an_uncancelled_token_cancels_it() {
+        let cancel = FlowCancellation::new();
+        cancel.escalate(sink_failure());
+        assert!(cancel.is_cancelled());
+        assert_eq!(cancel.reason(), Some(&sink_failure()));
+    }
+
+    /// Escalating with a reason that is not a failure is an ordinary cancel:
+    /// it cannot displace the reason already recorded.
+    #[test]
+    fn test_escalate_with_a_graceful_reason_does_not_replace_anything() {
+        let cancel = FlowCancellation::new();
+        cancel.cancel(CancellationReason::SourceComplete);
+        cancel.escalate(CancellationReason::OperatorRequest);
+        assert_eq!(cancel.reason(), Some(&CancellationReason::SourceComplete));
+    }
+
+    /// A later `cancel` never displaces an escalation.
+    #[test]
+    fn test_cancel_after_escalation_is_ignored() {
+        let cancel = FlowCancellation::new();
+        cancel.cancel(CancellationReason::SourceComplete);
+        cancel.escalate(sink_failure());
+        cancel.cancel(CancellationReason::OperatorRequest);
+        assert_eq!(cancel.reason(), Some(&sink_failure()));
+    }
+
+    #[tokio::test]
+    async fn test_escalate_wakes_waiters() {
+        let cancel = FlowCancellation::new();
+        let waiter = cancel.clone();
+        let handle = tokio::spawn(async move { waiter.cancelled().await });
+        cancel.escalate(sink_failure());
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("a waiter must wake when the token is escalated")
+            .unwrap();
     }
 }

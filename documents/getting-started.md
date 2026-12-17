@@ -805,15 +805,19 @@ Expected output:
 [hello-sink] seq=2: Hello, World! (message 3)
 [hello-sink] seq=3: Hello, World! (message 4)
 [hello-sink] seq=4: Hello, World! (message 5)
+[hello-sink] Stream complete.
+[hello-sink] Received 5 messages total.
 
   ── Summary ─────────────────────────────────────────────────
-  Duration:  140µs
+  Duration:  172µs
   Elements:  5
   Delivered:  5
-  Throughput:  35651 elem/s
+  Throughput:  29133 elem/s
   Errors:  0
   Flow state:  Completed
 ```
+
+The last two lines come from the sink's `complete`, which the runtime calls once the source has finished and every element has been delivered, and its `teardown`, which runs as the flow ends.
 
 `Elements` counts what the source produced and `Delivered` what the sink consumed. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Duration` is the flow's own, as the runtime measured it.
 

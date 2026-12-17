@@ -3,17 +3,65 @@
 //! `HostToComponent` copy event the runtime's invariant test counts —
 //! a sink that ignored the payload would skip that copy and break the
 //! "exactly 4 copies per element" assertion in the end-to-end test.
+//!
+//! Configuration (JSON string via `lifecycle.init`):
+//! ```json
+//! { "expect": 100 }
+//! ```
+//!
+//! - `expect` — how many elements the stream should deliver. When it is
+//!   set, `complete` fails unless exactly that many arrived, so a flow that
+//!   completes proves the runtime called `complete` once, after the last
+//!   element. Absent, `complete` always succeeds.
 
 #[allow(warnings)]
 mod bindings;
+
+use std::cell::Cell;
 
 use bindings::exports::torvyn::streaming::{lifecycle, sink};
 use bindings::torvyn::streaming::types::{BackpressureSignal, ProcessError, StreamElement};
 
 struct EchoSink;
 
+thread_local! {
+    /// Elements received since `init`.
+    static RECEIVED: Cell<u64> = const { Cell::new(0) };
+    /// The `expect` setting, if any.
+    static EXPECTED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Extract an unsigned integer field from a flat JSON object.
+///
+/// The same deliberately minimal reader as the echo source's: this fixture's
+/// configs are written by the tests, are always flat, and are always
+/// integer-valued. Returns `None` when the key is absent or its value is not
+/// a run of ASCII digits.
+fn json_u64_field(config: &str, key: &str) -> Option<u64> {
+    let mut needle = String::with_capacity(key.len() + 2);
+    needle.push('"');
+    needle.push_str(key);
+    needle.push('"');
+
+    let key_at = config.find(&needle)?;
+    let after_key = &config[key_at + needle.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+
+    let digits: String = after_colon
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
 impl lifecycle::Guest for EchoSink {
-    fn init(_config: String) -> Result<(), ProcessError> {
+    fn init(config: String) -> Result<(), ProcessError> {
+        RECEIVED.set(0);
+        EXPECTED.set(json_u64_field(&config, "expect"));
         Ok(())
     }
 
@@ -27,11 +75,18 @@ impl sink::Guest for EchoSink {
         // the test asserts on the meta-level sequence and on the copy
         // ledger.
         let _ = element.payload.read_all();
+        RECEIVED.set(RECEIVED.get() + 1);
         Ok(BackpressureSignal::Ready)
     }
 
     fn complete() -> Result<(), ProcessError> {
-        Ok(())
+        let received = RECEIVED.get();
+        match EXPECTED.get() {
+            Some(expected) if expected != received => Err(ProcessError::Internal(format!(
+                "expected {expected} elements, received {received}"
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 

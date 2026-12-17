@@ -137,7 +137,7 @@ Exported by data-consuming components.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `push` | `func(element: stream-element) -> result<backpressure-signal, process-error>` | Push an element into the sink. Returns `ready` (accept more) or `pause` (slow down). Input is borrowed — sink must copy payload bytes during this call if it needs to buffer them. |
-| `complete` | `func() -> result<_, process-error>` | Signal that no more elements will arrive. Sink should flush any buffered data. |
+| `complete` | `func() -> result<_, process-error>` | Signal that no more elements will arrive. Sink should flush any buffered data. Called once, after the sink's last element, when the flow ends without failing: its sources have finished, or it was stopped on request (`torvyn run --timeout`, Ctrl+C). Not called when the flow fails. An error, or not returning within the component invocation timeout, fails the flow and names the sink. Every sink of the flow is completed, even after one fails. |
 
 ### `interface lifecycle`
 
@@ -146,7 +146,7 @@ Optional. Exported by components that need initialization or cleanup.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `init` | `func(config: string) -> result<_, process-error>` | Called once after instantiation, before stream processing. Configuration string is component-specific (JSON recommended). Error prevents pipeline startup. |
-| `teardown` | `func()` | Called once during shutdown. Best-effort — the runtime may skip this on forced termination. |
+| `teardown` | `func()` | Called once as the flow ends, whatever it ended in: after its sinks have been completed, downstream components first. Also called on the components already initialized when a pipeline fails to start. Best-effort — a component that does not return within the component invocation timeout is abandoned, and the runtime may skip this on forced termination. |
 
 ## Extension Interfaces
 

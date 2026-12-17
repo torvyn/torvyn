@@ -27,9 +27,10 @@ use torvyn_engine::{
     WasmtimeEngineConfig, WasmtimeInvoker,
 };
 use torvyn_integration_tests::real_wasm::{
-    await_flow_terminal, echo_sink_wasm, echo_source_wasm, file_uri, identity_processor_wasm,
-    net_probe_wasm, spawn_real_coordinator, wait_for_sink_count, wait_for_zero_live_buffers,
-    EverySinkRecordingInvoker, RecordingInvoker, SINK_COMPONENT_ID,
+    await_flow_outcome, await_flow_terminal, echo_sink_wasm, echo_source_wasm, file_uri,
+    identity_processor_wasm, net_probe_wasm, spawn_real_coordinator, wait_for_sink_count,
+    wait_for_zero_live_buffers, Ending, EverySinkRecordingInvoker, RecordingInvoker,
+    SINK_COMPONENT_ID,
 };
 use torvyn_pipeline::{
     instantiate_pipeline, NodeConfig, PipelineTopology, PipelineTopologyBuilder,
@@ -325,7 +326,8 @@ async fn test_real_pipeline_handles_source_completion_gracefully() {
 
 /// Build the canonical source → processor → sink `FlowDef` used by the
 /// host-driven end-to-end tests, with the source configured to emit
-/// `element_count` elements.
+/// `element_count` elements and the sink to expect them — so a flow that
+/// completes has also had its sink completed, once, after the last one.
 fn host_e2e_flow(element_count: u64) -> torvyn_config::FlowDef {
     use std::collections::BTreeMap;
     use torvyn_config::{EdgeDef, EdgeEndpoint, FlowDef, NodeDef};
@@ -372,7 +374,11 @@ fn host_e2e_flow(element_count: u64) -> torvyn_config::FlowDef {
     );
     nodes.insert(
         "sink".to_owned(),
-        node(file_uri(echo_sink_wasm()), "torvyn:streaming/sink", None),
+        node(
+            file_uri(echo_sink_wasm()),
+            "torvyn:streaming/sink",
+            Some(format!("{{\"expect\":{element_count}}}")),
+        ),
     );
 
     FlowDef {
@@ -1126,7 +1132,70 @@ async fn run_recording_every_sink(
     wait_for_zero_live_buffers(&manager, Duration::from_secs(10)).await;
 
     let recorded = pushes.lock().expect("pushes mutex").clone();
+    assert_ended_well(topology, &invoker.endings(), &recorded);
     (recorded, handle.flow_id(), manager)
+}
+
+/// The end of a flow that completed, as the host saw it: every sink was
+/// completed once, after the last element it received, and only then was
+/// every component torn down — each once, and each before the stages that
+/// feed it.
+///
+/// Node `i` of `topology` is component `i + 1`.
+fn assert_ended_well(
+    topology: &PipelineTopology,
+    endings: &[Ending],
+    pushes: &[(ComponentId, u64)],
+) {
+    let component = |node: usize| ComponentId::new(node as u64 + 1);
+
+    // Completions first, then teardowns, and nothing out of turn.
+    let split = endings
+        .iter()
+        .position(|e| matches!(e, Ending::TornDown(_)))
+        .unwrap_or(endings.len());
+    let (completed, torn_down) = endings.split_at(split);
+
+    let mut completed: Vec<(ComponentId, usize, bool)> = completed
+        .iter()
+        .map(|e| match *e {
+            Ending::Completed { sink, pushes, ok } => (sink, pushes, ok),
+            Ending::TornDown(_) => unreachable!("split at the first teardown"),
+        })
+        .collect();
+    completed.sort_unstable();
+    let expected: Vec<(ComponentId, usize, bool)> = topology
+        .sink_nodes()
+        .into_iter()
+        .map(|(node, _)| {
+            let sink = component(node);
+            let received = pushes.iter().filter(|(c, _)| *c == sink).count();
+            (sink, received, true)
+        })
+        .collect();
+    assert_eq!(completed, expected, "{endings:?}");
+
+    let torn_down: Vec<ComponentId> = torn_down
+        .iter()
+        .map(|e| match *e {
+            Ending::TornDown(c) => c,
+            Ending::Completed { sink, .. } => {
+                panic!("{sink} was completed after a teardown: {endings:?}")
+            }
+        })
+        .collect();
+    let mut each = torn_down.clone();
+    each.sort_unstable();
+    let all: Vec<ComponentId> = (0..topology.node_count()).map(component).collect();
+    assert_eq!(each, all, "every component, torn down once: {torn_down:?}");
+    let position = |c: ComponentId| torn_down.iter().position(|&t| t == c);
+    for edge in topology.edges() {
+        let (producer, consumer) = (component(edge.from_node()), component(edge.to_node()));
+        assert!(
+            position(consumer) < position(producer),
+            "{consumer} was torn down after {producer}, which feeds it: {torn_down:?}"
+        );
+    }
 }
 
 fn sequences_at(pushes: &[(ComponentId, u64)], sink: u64) -> Vec<u64> {
@@ -1363,11 +1432,12 @@ async fn test_host_runs_a_fanned_out_flow_definition_to_completion() {
         );
     }
 
-    // The source is pulled once more than it produces, to learn it is done;
-    // the processor and each sink are invoked once per element.
+    // The processor is invoked once per element. The source is pulled once
+    // more than it produces, to learn it is done, and each sink is invoked
+    // once more than it receives, to be told the stream is over.
     let mut invocations: Vec<u64> = snapshot.components.iter().map(|c| c.invocations).collect();
     invocations.sort_unstable();
-    assert_eq!(invocations, vec![N, N, N, N + 1]);
+    assert_eq!(invocations, vec![N, N + 1, N + 1, N + 1]);
 
     // N elements entered; each reached both sinks.
     assert_eq!(snapshot.elements_total, N);
@@ -1392,6 +1462,127 @@ async fn test_host_runs_a_fanned_out_flow_definition_to_completion() {
         .iter()
         .filter(|s| s.to != "audit")
         .all(|s| s.capacity == torvyn_types::DEFAULT_QUEUE_DEPTH));
+}
+
+// ===========================================================================
+// The end of the stream
+// ===========================================================================
+//
+// A sink is told when its stream is over, through `sink.complete`, so that it
+// can flush what it has buffered; then every component's
+// `lifecycle.teardown` runs. The runtime used to call neither: a sink that
+// buffered its writes lost them, and every flow reported success.
+
+/// Source → processor → sink, with the source emitting `count` elements and
+/// the echo sink configured to expect `expect` of them.
+fn three_stage_expecting(name: &'static str, count: u64, expect: u64) -> PipelineTopology {
+    PipelineTopologyBuilder::new(name)
+        .add_node(
+            "source",
+            ComponentRole::Source,
+            &file_uri(echo_source_wasm()),
+            NodeConfig {
+                init_config: Some(format!("{{\"count\":{count}}}")),
+                ..NodeConfig::default()
+            },
+        )
+        .add_node(
+            "processor",
+            ComponentRole::Processor,
+            &file_uri(identity_processor_wasm()),
+            NodeConfig::default(),
+        )
+        .add_node(
+            "sink",
+            ComponentRole::Sink,
+            &file_uri(echo_sink_wasm()),
+            NodeConfig {
+                init_config: Some(format!("{{\"expect\":{expect}}}")),
+                ..NodeConfig::default()
+            },
+        )
+        .add_edge("source", "output", "processor", "input")
+        .add_edge("processor", "output", "sink", "input")
+        .build()
+        .expect("three-stage real-Wasm topology must build")
+}
+
+/// Run `topology` until the reactor has reaped it, returning how it ended
+/// and how each component's part in it ended.
+async fn run_to_outcome(topology: &PipelineTopology) -> (torvyn_reactor::FlowOutcome, Vec<Ending>) {
+    let invoker = Arc::new(EverySinkRecordingInvoker::new(Arc::default()));
+    let engine = WasmtimeEngine::new(WasmtimeEngineConfig::default())
+        .expect("WasmtimeEngine must initialise");
+    let (reactor, _coordinator_join) =
+        spawn_real_coordinator(Arc::clone(&invoker), engine.resource_manager());
+    let handle = instantiate_pipeline(topology, &engine, &invoker, &reactor)
+        .await
+        .expect("instantiate_pipeline must succeed");
+
+    let outcome = await_flow_outcome(&reactor, handle.flow_id(), Duration::from_secs(30)).await;
+    (outcome, invoker.endings())
+}
+
+/// The sink — a real guest that checks, when it is completed, that every
+/// element it was promised has arrived — is completed once, after the last
+/// of them. Then every component is torn down, sink first.
+#[tokio::test]
+async fn test_real_sink_is_completed_after_its_last_element_then_all_are_torn_down() {
+    const N: u64 = 100;
+    let topology = three_stage_expecting("e2e-complete", N, N);
+
+    let (outcome, endings) = run_to_outcome(&topology).await;
+
+    assert_eq!(outcome.state, FlowState::Completed, "{outcome}");
+    assert_eq!(
+        endings,
+        vec![
+            Ending::Completed {
+                sink: ComponentId::new(3),
+                pushes: N as usize,
+                ok: true,
+            },
+            Ending::TornDown(ComponentId::new(3)),
+            Ending::TornDown(ComponentId::new(2)),
+            Ending::TornDown(ComponentId::new(1)),
+        ]
+    );
+}
+
+/// A sink that cannot complete its stream — here, one told to expect an
+/// element more than the source produces — fails the flow. The outcome names
+/// the sink and carries the guest's own message, and every component is still
+/// torn down.
+#[tokio::test]
+async fn test_real_sink_that_cannot_complete_fails_the_flow() {
+    const N: u64 = 20;
+    let topology = three_stage_expecting("e2e-complete-fails", N, N + 1);
+
+    let (outcome, endings) = run_to_outcome(&topology).await;
+
+    assert_eq!(outcome.state, FlowState::Failed, "{outcome}");
+    assert_eq!(outcome.failing_component(), Some(ComponentId::new(3)));
+    let error = outcome
+        .component_error()
+        .expect("the outcome must carry the sink's error")
+        .to_string();
+    assert!(
+        error.contains("expected 21 elements, received 20"),
+        "the guest's message must reach the outcome: {error}"
+    );
+    assert_eq!(
+        endings,
+        vec![
+            Ending::Completed {
+                sink: ComponentId::new(3),
+                pushes: N as usize,
+                ok: false,
+            },
+            Ending::TornDown(ComponentId::new(3)),
+            Ending::TornDown(ComponentId::new(2)),
+            Ending::TornDown(ComponentId::new(1)),
+        ]
+    );
 }
 
 // ===========================================================================

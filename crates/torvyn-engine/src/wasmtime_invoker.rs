@@ -451,6 +451,33 @@ impl ComponentInvoker for WasmtimeInvoker {
         }
     }
 
+    /// # COLD PATH — once per sink, when its flow ends.
+    async fn invoke_complete(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        let state = Self::wasmtime_state(instance)?;
+        Self::refuel(state);
+
+        let outer = match &state.bindings {
+            Some(WitBindings::DataSink(b)) => {
+                b.torvyn_streaming_sink()
+                    .call_complete(&mut state.store)
+                    .await
+            }
+            _ => {
+                return Err(ProcessError::Internal(format!(
+                    "Component {component_id} is not a data-sink — `complete` is not exported"
+                )))
+            }
+        };
+
+        outer
+            .map_err(|e| Self::convert_wasm_error(e, component_id, "complete"))?
+            .map_err(Self::convert_wit_process_error)
+    }
+
     /// Record the emitted buffer's holder count in the resource manager.
     ///
     /// By the time the reactor delivers an element, `convert_output_element`
@@ -776,12 +803,38 @@ mod tests {
         assert_eq!(engine.fuel_remaining(&instance), Some(budget), "push");
 
         engine.set_fuel(&mut instance, 1).expect("set_fuel");
+        let _ = invoker.invoke_complete(&mut instance, cid).await;
+        assert_eq!(engine.fuel_remaining(&instance), Some(budget), "complete");
+
+        engine.set_fuel(&mut instance, 1).expect("set_fuel");
         let _ = invoker.invoke_init(&mut instance, cid, "{}").await;
         assert_eq!(engine.fuel_remaining(&instance), Some(budget), "init");
 
         engine.set_fuel(&mut instance, 1).expect("set_fuel");
         invoker.invoke_teardown(&mut instance, cid).await;
         assert_eq!(engine.fuel_remaining(&instance), Some(budget), "teardown");
+    }
+
+    /// `complete` belongs to the sink interface. Asked of a component that
+    /// does not export it, the invoker says so rather than reporting a flush
+    /// that never happened.
+    #[tokio::test]
+    async fn test_complete_on_a_component_that_is_not_a_sink_is_an_error() {
+        let (_engine, mut instance) =
+            instance_with_config(crate::WasmtimeEngineConfig::default()).await;
+        let invoker = WasmtimeInvoker::new();
+
+        let result = invoker
+            .invoke_complete(&mut instance, ComponentId::new(9))
+            .await;
+
+        match result {
+            Err(ProcessError::Internal(message)) => {
+                assert!(message.contains("component-9"), "{message}");
+                assert!(message.contains("not a data-sink"), "{message}");
+            }
+            other => panic!("expected an internal error naming the component, got {other:?}"),
+        }
     }
 
     /// With fuel budgeting disabled the refuel step is a no-op and must not

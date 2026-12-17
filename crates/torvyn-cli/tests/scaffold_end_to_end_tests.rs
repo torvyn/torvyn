@@ -573,6 +573,177 @@ fn a_failing_pipeline_reports_failure_in_json() {
     assert!(parsed["data"]["flow_stopped_because"].is_string());
 }
 
+/// A sink is told when its stream is over — once, after the last element — so
+/// that it can flush what it buffered, and every component is then torn down.
+/// A sink that cannot flush fails the run, naming itself.
+///
+/// The runtime used to call neither `complete` nor `teardown`. A sink that
+/// buffered its output lost whatever it had not yet written, and the run still
+/// reported `Completed`.
+///
+/// The scaffolded sink is patched to print a marker from each, and to refuse
+/// to flush when its node is configured with `fail-complete` — so one build
+/// serves both runs, and only the manifest changes between them.
+#[test]
+fn a_sink_is_completed_then_torn_down_and_a_failed_flush_fails_the_run() {
+    let workspace = TempDir::new().expect("temp workspace");
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["init", "ending", "--template", "full-pipeline"])
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+    let project = workspace.path().join("ending");
+
+    let lib_rs = project.join("components/sink/src/lib.rs");
+    let source = std::fs::read_to_string(&lib_rs).expect("read the sink");
+    let declaration = "struct Sink;";
+    let lifecycle = "    fn init(_config: String) -> Result<(), ProcessError> {\n\
+                     \x20       Ok(())\n\
+                     \x20   }\n\
+                     \n\
+                     \x20   fn teardown() {}";
+    let complete = "    fn complete() -> Result<(), ProcessError> {";
+    for marker in [declaration, lifecycle, complete] {
+        assert_eq!(
+            source.matches(marker).count(),
+            1,
+            "the sink template no longer contains what this test patches ({marker:?}):\n{source}"
+        );
+    }
+    let patched = source
+        .replacen(
+            declaration,
+            "static FAIL_COMPLETE: std::sync::atomic::AtomicBool =\n\
+             \x20   std::sync::atomic::AtomicBool::new(false);\n\
+             \n\
+             struct Sink;",
+            1,
+        )
+        .replacen(
+            lifecycle,
+            "    fn init(config: String) -> Result<(), ProcessError> {\n\
+             \x20       FAIL_COMPLETE.store(\n\
+             \x20           config == \"fail-complete\",\n\
+             \x20           std::sync::atomic::Ordering::Relaxed,\n\
+             \x20       );\n\
+             \x20       Ok(())\n\
+             \x20   }\n\
+             \n\
+             \x20   fn teardown() {\n\
+             \x20       println!(\"[test] teardown\");\n\
+             \x20   }",
+            1,
+        )
+        .replacen(
+            complete,
+            "    fn complete() -> Result<(), ProcessError> {\n\
+             \x20       println!(\"[test] complete\");\n\
+             \x20       if FAIL_COMPLETE.load(std::sync::atomic::Ordering::Relaxed) {\n\
+             \x20           return Err(ProcessError::Internal(\"flush refused by test\".into()));\n\
+             \x20       }",
+            1,
+        );
+    std::fs::write(&lib_rs, patched).expect("write the sink");
+
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["build"])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+
+    // A flow that runs to completion: the sink prints every element, then is
+    // completed, then torn down — each exactly once, in that order.
+    let run = Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["run"])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&run.get_output().stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("Completed")
+            && (stderr.contains("Errors:  0") || stderr.contains("Errors: 0")),
+        "the run did not complete cleanly:\n{stderr}"
+    );
+    let elements = stdout
+        .lines()
+        .filter(|line| line.contains("HELLO, TORVYN!"))
+        .count();
+    assert!(elements > 0, "the sink printed no elements:\n{stdout}");
+    let markers: Vec<&str> = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("[test]"))
+        .collect();
+    assert_eq!(
+        markers,
+        ["[test] complete", "[test] teardown"],
+        "the sink must be completed after its last element, then torn down:\n{stdout}"
+    );
+
+    // The same pipeline with a sink that cannot flush. Everything was
+    // delivered, but the stream did not end well, and the run must say so.
+    let manifest_path = project.join("Torvyn.toml");
+    let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let sink_node =
+        "[flow.main.nodes.sink]\ncomponent = \"sink\"\ninterface = \"torvyn:streaming/sink\"";
+    assert!(
+        manifest.contains(sink_node),
+        "the template no longer declares its sink the way this test edits:\n{manifest}"
+    );
+    std::fs::write(
+        &manifest_path,
+        manifest.replacen(
+            sink_node,
+            &format!("{sink_node}\nconfig = \"fail-complete\""),
+            1,
+        ),
+    )
+    .expect("write manifest");
+
+    let run = Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["run"])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .failure();
+    let stdout = String::from_utf8_lossy(&run.get_output().stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr).into_owned();
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("HELLO, TORVYN!"))
+            .count(),
+        elements,
+        "every element is still delivered before the sink is completed:\n{stdout}"
+    );
+    let markers: Vec<&str> = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("[test]"))
+        .collect();
+    assert_eq!(
+        markers,
+        ["[test] complete", "[test] teardown"],
+        "a sink that failed to flush is still torn down:\n{stdout}"
+    );
+    for expected in [
+        "Failed",
+        "flow \"main\" failed",
+        "component \"sink\"",
+        "flush refused by test",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "the failure does not mention {expected:?}:\n{stderr}"
+        );
+    }
+}
+
 /// A resource limit written in the manifest must actually bind the component.
 ///
 /// Both the per-node budget and the manifest-wide default were parsed,

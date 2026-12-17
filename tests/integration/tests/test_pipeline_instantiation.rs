@@ -25,14 +25,20 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use torvyn_engine::mock::MockEngine;
+use torvyn_engine::{
+    ComponentInstance, ComponentInvoker, OutputElement, ProcessResult, StreamElement,
+};
 use torvyn_integration_tests::{
     processor, sink, source, spawn_coordinator_with_arc, PullBehavior, PushBehavior, TestInvoker,
 };
 use torvyn_pipeline::{
     instantiate_pipeline, shutdown_pipeline, NodeConfig, PipelineTopologyBuilder,
 };
-use torvyn_types::{ComponentRole, FlowState};
+use torvyn_types::{
+    BackpressureSignal, BufferHandle, ComponentId, ComponentRole, FlowState, ProcessError,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -273,6 +279,181 @@ async fn test_shutdown_pipeline_cancels_running_flow() {
             // Flow was reaped — also acceptable.
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup when a pipeline fails to start
+// ---------------------------------------------------------------------------
+
+/// Records each `lifecycle.teardown` call, and can be told never to return
+/// from one. Every other call goes to a [`TestInvoker`].
+struct TeardownRecorder {
+    inner: TestInvoker,
+    torn_down: Mutex<Vec<ComponentId>>,
+    hang: bool,
+}
+
+impl TeardownRecorder {
+    fn new(hang: bool) -> Self {
+        Self {
+            inner: TestInvoker::new(0),
+            torn_down: Mutex::new(Vec::new()),
+            hang,
+        }
+    }
+
+    fn torn_down(&self) -> Vec<ComponentId> {
+        self.torn_down.lock().expect("test mutex").clone()
+    }
+}
+
+#[async_trait]
+impl ComponentInvoker for TeardownRecorder {
+    async fn invoke_pull(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+    ) -> Result<Option<OutputElement>, ProcessError> {
+        self.inner.invoke_pull(instance, component_id).await
+    }
+
+    async fn invoke_process(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+        element: StreamElement,
+    ) -> Result<ProcessResult, ProcessError> {
+        self.inner
+            .invoke_process(instance, component_id, element)
+            .await
+    }
+
+    async fn invoke_push(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+        element: StreamElement,
+    ) -> Result<BackpressureSignal, ProcessError> {
+        self.inner
+            .invoke_push(instance, component_id, element)
+            .await
+    }
+
+    async fn invoke_complete(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        self.inner.invoke_complete(instance, component_id).await
+    }
+
+    fn share_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+        consumers: std::num::NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        self.inner.share_payload(producer, payload, consumers)
+    }
+
+    async fn invoke_init(
+        &self,
+        instance: &mut ComponentInstance,
+        component_id: ComponentId,
+        config: &str,
+    ) -> Result<(), ProcessError> {
+        self.inner.invoke_init(instance, component_id, config).await
+    }
+
+    async fn invoke_teardown(&self, _instance: &mut ComponentInstance, component_id: ComponentId) {
+        self.torn_down
+            .lock()
+            .expect("test mutex")
+            .push(component_id);
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A pipeline whose last node cannot be loaded, declared out of topological
+/// order: the processor is node 0 (component 1) and the source node 1
+/// (component 2), so the source is initialized first.
+fn pipeline_failing_at_its_sink() -> torvyn_pipeline::PipelineTopology {
+    PipelineTopologyBuilder::new("integration-partial")
+        .add_node(
+            "proc",
+            ComponentRole::Processor,
+            "mock://proc",
+            NodeConfig::default(),
+        )
+        .add_node(
+            "src",
+            ComponentRole::Source,
+            "mock://src",
+            NodeConfig::default(),
+        )
+        .add_node(
+            "snk",
+            ComponentRole::Sink,
+            "unsupported://snk",
+            NodeConfig::default(),
+        )
+        .add_edge("src", "output", "proc", "input")
+        .add_edge("proc", "output", "snk", "input")
+        .build()
+        .expect("topology must build")
+}
+
+/// When a pipeline fails to start, the components already initialized are
+/// torn down in the reverse of the order they were initialized in —
+/// downstream first, as when a flow ends — not in the reverse of the order
+/// the manifest happened to declare them.
+#[tokio::test]
+async fn a_pipeline_that_fails_to_start_tears_down_what_it_initialized_downstream_first() {
+    let invoker = Arc::new(TeardownRecorder::new(false));
+    // The pipeline never reaches the reactor, so its invoker is never used.
+    let (reactor, _coordinator_join) = spawn_coordinator_with_arc(Arc::new(TestInvoker::new(0)));
+
+    let result = instantiate_pipeline(
+        &pipeline_failing_at_its_sink(),
+        &MockEngine::new(),
+        &invoker,
+        &reactor,
+    )
+    .await;
+
+    assert!(result.is_err(), "the sink cannot be loaded");
+    assert_eq!(
+        invoker.torn_down(),
+        [ComponentId::new(1), ComponentId::new(2)],
+        "the processor feeds nothing that was initialized; the source feeds it"
+    );
+}
+
+/// A component that never returns from `teardown` is abandoned, so the error
+/// that made the pipeline fail is still returned — as it is when a flow ends.
+#[tokio::test(start_paused = true)]
+async fn a_pipeline_that_fails_to_start_abandons_a_teardown_that_never_returns() {
+    let invoker = Arc::new(TeardownRecorder::new(true));
+    // The pipeline never reaches the reactor, so its invoker is never used.
+    let (reactor, _coordinator_join) = spawn_coordinator_with_arc(Arc::new(TestInvoker::new(0)));
+
+    let result = instantiate_pipeline(
+        &pipeline_failing_at_its_sink(),
+        &MockEngine::new(),
+        &invoker,
+        &reactor,
+    )
+    .await;
+
+    let error = result.expect_err("the sink cannot be loaded").to_string();
+    assert!(error.contains("snk"), "the error names the node: {error}");
+    assert_eq!(
+        invoker.torn_down(),
+        [ComponentId::new(1), ComponentId::new(2)],
+        "both components were still asked to tear down"
+    );
 }
 
 /// Topology helper functions exposed by the harness must be useful as

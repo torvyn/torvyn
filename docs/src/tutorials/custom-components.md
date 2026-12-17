@@ -51,7 +51,7 @@ world my-component {
 The `lifecycle` interface provides two functions:
 
 - `init(config: string) -> result<_, process-error>` — called once after instantiation, before any stream processing begins. The `config` string is provided by the pipeline configuration and is typically JSON.
-- `teardown()` — called once during shutdown. Release external resources here. The runtime calls this on a best-effort basis; it may not be called if the host shuts down forcefully or a timeout expires.
+- `teardown()` — called once as the flow ends, however it ended. Release external resources here. The runtime calls this on a best-effort basis: a component that does not return within the component invocation timeout is abandoned, and it may not be called at all if the host shuts down forcefully.
 
 ### Example: Rate Limiter Contract
 
@@ -278,7 +278,7 @@ export!(RateLimiter);
 
 The runtime's error policy determines what happens when a component returns an error: it may retry, skip the element, or shut down the component, depending on the configured `ErrorPolicy`.
 
-**Clean teardown.** The `teardown` function is called by the runtime during orderly shutdown. Components should release external resources (close connections, flush buffers) here. The runtime enforces a configurable timeout on teardown; if the component does not return in time, the runtime proceeds with forced termination.
+**Clean teardown.** The `teardown` function is called by the runtime once, as the flow ends — whether it completed, was stopped, or failed. Components should release external resources (close connections, files) here. A sink flushes buffered data earlier, in `complete`, which the runtime calls only when the flow did not fail, so that a failed flush can still fail it. Teardown is bounded by the component invocation timeout (5 seconds); a component that does not return in time is abandoned, and the flow ends without it.
 
 ## Part 4: Testing Locally
 

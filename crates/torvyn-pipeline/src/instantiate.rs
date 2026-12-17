@@ -20,7 +20,7 @@ use tracing::{info, instrument, warn};
 
 use torvyn_engine::{ComponentInstance, ComponentInvoker, ComponentLimits, WasmEngine};
 use torvyn_reactor::{
-    config::{FlowConfig, StreamConfig},
+    config::{FlowConfig, StreamConfig, TimeoutConfig},
     handle::ReactorHandle,
     topology::{FlowTopology, StageDefinition, StreamConnection},
 };
@@ -127,7 +127,7 @@ where
                 instances_by_idx[node_idx] = Some(instance);
             }
             Err(err) => {
-                cleanup_partial(invoker, &mut instances_by_idx).await;
+                cleanup_partial(topology, invoker, &mut instances_by_idx).await;
                 return Err(err);
             }
         }
@@ -182,7 +182,8 @@ where
 
     // Step 4: hand off to the reactor. From this point the reactor owns
     // the instances (the flow driver consumes them) and is responsible
-    // for invoking lifecycle.teardown during drain.
+    // for invoking `sink.complete` and `lifecycle.teardown` as the flow
+    // ends.
     let flow_id = reactor
         .spawn_flow(flow_config, instances)
         .await
@@ -346,22 +347,36 @@ fn stream_config_from_edge(ec: &EdgeConfig) -> StreamConfig {
 }
 
 /// Tear down all already-initialized components, in reverse topological
-/// order. Slots that are `None` were never successfully initialized and
-/// are skipped. Called only on failure paths; the success path hands
-/// instances to the reactor.
+/// order — the reverse of the order they were initialized in. Slots that
+/// are `None` were never successfully initialized and are skipped. Called
+/// only on failure paths; the success path hands instances to the reactor,
+/// whose flow driver tears them down when the flow ends.
+///
+/// Each call is bounded by the component invocation timeout, as it is when
+/// a flow ends: a component that does not return in time is abandoned, so
+/// that the error that caused the cleanup is still returned.
 async fn cleanup_partial<I: ComponentInvoker>(
+    topology: &PipelineTopology,
     invoker: &Arc<I>,
     instances_by_idx: &mut [Option<ComponentInstance>],
 ) {
-    for (idx, slot) in instances_by_idx.iter_mut().enumerate().rev() {
-        if let Some(instance) = slot.as_mut() {
+    let timeout = TimeoutConfig::default().component_invocation_timeout;
+    for &idx in topology.execution_order().iter().rev() {
+        if let Some(instance) = instances_by_idx[idx].as_mut() {
             let component_id = instance.component_id();
             warn!(
                 component_id = %component_id,
                 node_idx = idx,
                 "Tearing down component during partial-instantiation cleanup"
             );
-            invoker.invoke_teardown(instance, component_id).await;
+            let teardown = invoker.invoke_teardown(instance, component_id);
+            if tokio::time::timeout(timeout, teardown).await.is_err() {
+                warn!(
+                    component_id = %component_id,
+                    timeout = ?timeout,
+                    "component teardown did not return in time; abandoning it"
+                );
+            }
         }
     }
     // Slots are dropped along with the borrowed slice's owner; engine

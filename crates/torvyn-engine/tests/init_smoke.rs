@@ -3,8 +3,9 @@
 //! Loads `tests/fixtures/init_smoke.wasm` (a `data-sink`-world component
 //! built by `cargo component build`; see `tests/fixtures/build.sh`),
 //! compiles it through [`WasmtimeEngine`], instantiates it via the bindgen
-//! plumbing introduced in Session 2.1, and invokes
-//! `lifecycle.init` through the typed [`WasmtimeInvoker`] path.
+//! plumbing introduced in Session 2.1, and invokes `lifecycle.init`,
+//! `sink.complete` and `lifecycle.teardown` through the typed
+//! [`WasmtimeInvoker`] path.
 
 #![cfg(feature = "wasmtime-backend")]
 
@@ -62,6 +63,13 @@ async fn data_sink_fixture_instantiates_and_runs_init() {
         .invoke_init(&mut instance, component_id, "{}")
         .await
         .expect("lifecycle.init returns Ok(())");
+
+    // `sink.complete` is the sink interface's end-of-stream call. The fixture
+    // flushes nothing and returns `ok`, which must arrive as `Ok(())`.
+    invoker
+        .invoke_complete(&mut instance, component_id)
+        .await
+        .expect("sink.complete returns Ok(())");
 
     invoker.invoke_teardown(&mut instance, component_id).await;
 }

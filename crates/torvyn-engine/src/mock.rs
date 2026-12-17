@@ -284,6 +284,27 @@ impl ComponentInvoker for MockInvoker {
         }
     }
 
+    async fn invoke_complete(
+        &self,
+        instance: &mut ComponentInstance,
+        _component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        self.invocation_count.fetch_add(1, Ordering::Relaxed);
+
+        if let ComponentInstanceInner::Mock(state) = &mut instance.inner {
+            state.call_count += 1;
+            if state.should_trap {
+                return Err(ProcessError::Fatal("mock complete trap".into()));
+            }
+            // Default: nothing was buffered, so the flush succeeds.
+            Ok(())
+        } else {
+            Err(ProcessError::Internal(
+                "mock invoker with non-mock instance".into(),
+            ))
+        }
+    }
+
     /// Mock payloads are synthetic handles that no resource manager owns, and
     /// the mock never releases a consumed input, so one handle can reach any
     /// number of consumers without anything to record.
@@ -575,6 +596,56 @@ mod tests {
             .await;
 
         assert_eq!(invoker.invocation_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_mock_invoker_complete_succeeds_and_counts() {
+        let engine = MockEngine::new();
+        let invoker = MockInvoker::new();
+
+        let compiled = engine.compile_component(b"test").unwrap();
+        let mut instance = engine
+            .instantiate(
+                &compiled,
+                MockEngine::mock_imports(),
+                ComponentId::new(1),
+                &WasiConfiguration::deny_all(),
+                &ComponentLimits::inherit(),
+            )
+            .await
+            .unwrap();
+
+        invoker
+            .invoke_complete(&mut instance, ComponentId::new(1))
+            .await
+            .expect("a mock sink flushes successfully by default");
+        assert_eq!(invoker.invocation_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_mock_invoker_complete_trap() {
+        let engine = MockEngine::new();
+        let invoker = MockInvoker::new();
+
+        let compiled = engine.compile_component(b"test").unwrap();
+        let mut instance = engine
+            .instantiate(
+                &compiled,
+                MockEngine::mock_imports(),
+                ComponentId::new(1),
+                &WasiConfiguration::deny_all(),
+                &ComponentLimits::inherit(),
+            )
+            .await
+            .unwrap();
+        if let ComponentInstanceInner::Mock(state) = &mut instance.inner {
+            state.should_trap = true;
+        }
+
+        let result = invoker
+            .invoke_complete(&mut instance, ComponentId::new(1))
+            .await;
+        assert!(matches!(result, Err(ProcessError::Fatal(_))), "{result:?}");
     }
 
     #[tokio::test]

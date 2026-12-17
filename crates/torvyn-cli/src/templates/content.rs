@@ -622,7 +622,8 @@ impl Guest for {{component_type}} {
     }
 
     fn complete() -> Result<(), ProcessError> {
-        // Called when the stream ends.
+        // Called once, after the last element, when the flow ends without
+        // failing. Flush anything buffered here; an error fails the flow.
         Ok(())
     }
 }
@@ -955,6 +956,8 @@ impl Guest for Sink {
     }
 
     fn complete() -> Result<(), ProcessError> {
+        // Called once, after the last element, when the flow ends without
+        // failing. This sink buffers nothing, so it has nothing to flush.
         Ok(())
     }
 }

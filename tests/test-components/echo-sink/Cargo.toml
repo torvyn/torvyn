@@ -3,7 +3,7 @@ name = "test-echo-sink"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Test sink component: reads the borrowed payload of each pushed element (records one HostToComponent copy)."
+description = "Test sink component: reads the borrowed payload of each pushed element (records one HostToComponent copy), and can check on complete that every expected element arrived."
 
 [lib]
 crate-type = ["cdylib"]

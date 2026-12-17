@@ -35,6 +35,10 @@ torvyn-host = { path = "../../crates/torvyn-host" }
 tokio = { version = "1.41.0", features = ["full"] }
 async-trait = "0.1"
 
+[dev-dependencies]
+# Paused time, so a test can wait out a timeout without waiting in real time.
+tokio = { version = "1.41.0", features = ["full", "test-util"] }
+
 [lints]
 workspace = true
 

@@ -44,6 +44,8 @@ struct TestInvoker {
     pull_count: AtomicU64,
     max_pulls: u64,
     should_error: AtomicBool,
+    completes: AtomicU64,
+    teardowns: AtomicU64,
 }
 
 impl TestInvoker {
@@ -52,6 +54,8 @@ impl TestInvoker {
             pull_count: AtomicU64::new(0),
             max_pulls,
             should_error: AtomicBool::new(false),
+            completes: AtomicU64::new(0),
+            teardowns: AtomicU64::new(0),
         }
     }
 
@@ -110,6 +114,18 @@ impl ComponentInvoker for TestInvoker {
         Ok(BackpressureSignal::Ready)
     }
 
+    async fn invoke_complete(
+        &self,
+        _instance: &mut ComponentInstance,
+        _component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        self.completes.fetch_add(1, Ordering::Relaxed);
+        if self.should_error.load(Ordering::Acquire) {
+            return Err(ProcessError::Fatal("test error".into()));
+        }
+        Ok(())
+    }
+
     /// Synthetic payloads are never released by this invoker, so a handle can
     /// reach any number of consumers without being shared.
     fn share_payload(
@@ -131,6 +147,7 @@ impl ComponentInvoker for TestInvoker {
     }
 
     async fn invoke_teardown(&self, _instance: &mut ComponentInstance, _component_id: ComponentId) {
+        self.teardowns.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -407,10 +424,11 @@ async fn test_flow_lifecycle_state_transitions() {
 async fn a_failed_flows_outcome_survives_reaping() {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ReactorCommand>(64);
     let (event_tx, _event_rx) = mpsc::channel::<ReactorEvent>(64);
+    let invoker = Arc::new(TestInvoker::erroring());
     let coordinator = ReactorCoordinator::new(
         cmd_rx,
         event_tx,
-        Arc::new(TestInvoker::erroring()),
+        Arc::clone(&invoker),
         Arc::new(NoopEventSink),
         Arc::new(DefaultResourceManager::new_for_testing()),
     );
@@ -456,6 +474,11 @@ async fn a_failed_flows_outcome_survives_reaping() {
     // the time this test waited for it.
     let duration = outcome.duration.expect("a reaped flow's duration");
     assert!(duration <= spawned.elapsed(), "{duration:?}");
+
+    // A failed flow's stream did not end well, so its sink is not told that
+    // it did; both components are still torn down.
+    assert_eq!(invoker.completes.load(Ordering::Relaxed), 0);
+    assert_eq!(invoker.teardowns.load(Ordering::Relaxed), 2);
 }
 
 /// A flow that ran to completion is reported as completed, not merely absent.
@@ -463,10 +486,11 @@ async fn a_failed_flows_outcome_survives_reaping() {
 async fn a_completed_flows_outcome_survives_reaping() {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ReactorCommand>(64);
     let (event_tx, _event_rx) = mpsc::channel::<ReactorEvent>(64);
+    let invoker = Arc::new(TestInvoker::new(3));
     let coordinator = ReactorCoordinator::new(
         cmd_rx,
         event_tx,
-        Arc::new(TestInvoker::new(3)),
+        Arc::clone(&invoker),
         Arc::new(NoopEventSink),
         Arc::new(DefaultResourceManager::new_for_testing()),
     );
@@ -504,6 +528,62 @@ async fn a_completed_flows_outcome_survives_reaping() {
     // which also spent polling intervals waiting for the reap, observed.
     let duration = outcome.duration.expect("a reaped flow's duration");
     assert!(duration <= spawned.elapsed(), "{duration:?}");
+
+    // The sink was told the stream ended, and both components were torn
+    // down, before the flow was reported as over.
+    assert_eq!(invoker.completes.load(Ordering::Relaxed), 1);
+    assert_eq!(invoker.teardowns.load(Ordering::Relaxed), 2);
+}
+
+/// Shutting the reactor down — what `torvyn run --timeout` and Ctrl+C do —
+/// stops a flow that would otherwise never end. What its sink received is
+/// still flushed, and every component is torn down, before shutdown returns.
+#[tokio::test]
+async fn a_flow_stopped_by_shutdown_completes_its_sink_and_tears_down() {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ReactorCommand>(64);
+    let (event_tx, _event_rx) = mpsc::channel::<ReactorEvent>(64);
+    let invoker = Arc::new(TestInvoker::new(u64::MAX));
+    let coordinator = ReactorCoordinator::new(
+        cmd_rx,
+        event_tx,
+        Arc::clone(&invoker),
+        Arc::new(NoopEventSink),
+        Arc::new(DefaultResourceManager::new_for_testing()),
+    );
+    let coord_handle = tokio::spawn(coordinator.run());
+    let handle = ReactorHandle::new(cmd_tx);
+
+    let topology = FlowTopology {
+        stages: vec![source(1), processor(2), sink(3)],
+        connections: vec![conn(0, 1), conn(1, 2)],
+    };
+    topology.validate().unwrap();
+    let instances = make_instances(&topology).await;
+    let flow_id = handle
+        .spawn_flow(FlowConfig::default_with_topology(topology), instances)
+        .await
+        .expect("spawn");
+
+    // Let the flow get going, so that shutdown stops it mid-stream.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while invoker.pull_count.load(Ordering::Relaxed) < 100 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the flow never started"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let result = handle.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(result.timed_out, 0, "the flow did not stop");
+
+    assert_eq!(invoker.completes.load(Ordering::Relaxed), 1);
+    assert_eq!(invoker.teardowns.load(Ordering::Relaxed), 3);
+    let outcome = handle.flow_outcome(flow_id).await.expect("outcome");
+    assert_eq!(outcome.state, FlowState::Cancelled, "{outcome}");
+
+    drop(handle);
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle).await;
 }
 
 /// A flow the reactor never issued has no outcome, which must be reported as

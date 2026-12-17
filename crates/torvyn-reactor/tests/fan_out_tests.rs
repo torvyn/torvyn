@@ -77,6 +77,9 @@ struct BufferInvoker {
 
     pulled: Mutex<HashMap<u64, u64>>,
     received: Mutex<Vec<Received>>,
+    /// Each sink completed, with how many elements it had received by then.
+    completed: Mutex<Vec<(u64, usize)>>,
+    torn_down: Mutex<Vec<u64>>,
     shares: Mutex<Vec<u32>>,
     signals: Mutex<Vec<BackpressureSignal>>,
 }
@@ -93,6 +96,8 @@ impl BufferInvoker {
             refuse_share: false,
             pulled: Mutex::new(HashMap::new()),
             received: Mutex::new(Vec::new()),
+            completed: Mutex::new(Vec::new()),
+            torn_down: Mutex::new(Vec::new()),
             shares: Mutex::new(Vec::new()),
             signals: Mutex::new(Vec::new()),
         }
@@ -129,6 +134,17 @@ impl BufferInvoker {
             .filter(|r| r.sink == sink)
             .map(|r| r.payload)
             .collect()
+    }
+
+    /// Each sink completed, in order, with how many elements it had received
+    /// when it was.
+    fn completed(&self) -> Vec<(u64, usize)> {
+        self.completed.lock().expect("test mutex").clone()
+    }
+
+    /// The components torn down, in order.
+    fn torn_down(&self) -> Vec<u64> {
+        self.torn_down.lock().expect("test mutex").clone()
     }
 
     fn shares(&self) -> Vec<u32> {
@@ -236,6 +252,20 @@ impl ComponentInvoker for BufferInvoker {
         Ok(BackpressureSignal::Ready)
     }
 
+    async fn invoke_complete(
+        &self,
+        _instance: &mut ComponentInstance,
+        component_id: ComponentId,
+    ) -> Result<(), ProcessError> {
+        let sink = component_id.as_u64();
+        let received = self.payloads_at(sink).len();
+        self.completed
+            .lock()
+            .expect("test mutex")
+            .push((sink, received));
+        Ok(())
+    }
+
     fn share_payload(
         &self,
         _producer: &ComponentInstance,
@@ -276,7 +306,11 @@ impl ComponentInvoker for BufferInvoker {
         Ok(())
     }
 
-    async fn invoke_teardown(&self, _instance: &mut ComponentInstance, _component_id: ComponentId) {
+    async fn invoke_teardown(&self, _instance: &mut ComponentInstance, component_id: ComponentId) {
+        self.torn_down
+            .lock()
+            .expect("test mutex")
+            .push(component_id.as_u64());
     }
 }
 
@@ -937,4 +971,130 @@ async fn a_routed_result_with_more_elements_than_streams_fails_the_flow() {
     let swept = resources.reclaim_flow_buffers(FLOW);
     assert_eq!(swept.returned_to_pool + swept.deallocated, 3);
     assert_eq!(resources.live_resource_count(), 0);
+}
+
+// ===========================================================================
+// The end of the stream
+// ===========================================================================
+
+/// Every stream of `topology`, as `(producer, consumer)` component ids.
+fn edges(topology: &FlowTopology) -> Vec<(u64, u64)> {
+    topology
+        .connections
+        .iter()
+        .map(|c| {
+            (
+                topology.stages[c.from_stage].component_id.as_u64(),
+                topology.stages[c.to_stage].component_id.as_u64(),
+            )
+        })
+        .collect()
+}
+
+/// Every component of the flow was torn down exactly once, each after every
+/// stage it feeds — the reverse of the order data flows in.
+fn assert_torn_down_downstream_first(
+    invoker: &BufferInvoker,
+    components: u64,
+    edges: &[(u64, u64)],
+) {
+    let torn_down = invoker.torn_down();
+    let mut each = torn_down.clone();
+    each.sort_unstable();
+    assert_eq!(each, (1..=components).collect::<Vec<_>>(), "{torn_down:?}");
+
+    let position = |id: u64| torn_down.iter().position(|&c| c == id);
+    for &(producer, consumer) in edges {
+        assert!(
+            position(consumer) < position(producer),
+            "{consumer} was torn down after {producer}, which feeds it: {torn_down:?}"
+        );
+    }
+}
+
+/// When a fanned-out flow ends, each branch's sink is told so exactly once,
+/// and only after every element meant for it has arrived — however deep the
+/// branch, and whichever branch the scheduler finished first.
+#[tokio::test]
+async fn every_branch_of_a_fan_out_is_completed_once_after_its_last_element() {
+    const N: u64 = 60;
+    let topology = FlowTopology {
+        stages: vec![source(1), sink(2), processor(3), sink(4), sink(5)],
+        connections: vec![conn(0, 1), conn(0, 2), conn(2, 3), conn(0, 4)],
+    };
+    let edges = edges(&topology);
+    let resources = manager_for(&topology);
+    let invoker = Arc::new(BufferInvoker::new(Arc::clone(&resources), FLOW, N));
+
+    let outcome = run(topology, &invoker, 64).await;
+
+    assert_eq!(outcome.state, FlowState::Completed, "{:?}", outcome.reason);
+    let mut completed = invoker.completed();
+    completed.sort_unstable();
+    let n = N as usize;
+    assert_eq!(completed, vec![(2, n), (4, n), (5, n)]);
+    assert_torn_down_downstream_first(&invoker, 5, &edges);
+}
+
+/// A sink two paths reconverge on is completed once, after both paths are
+/// done, not when the first of them runs dry.
+#[tokio::test]
+async fn a_diamond_completes_its_sink_once_after_both_paths() {
+    const N: u64 = 50;
+    let topology = FlowTopology {
+        stages: vec![source(1), processor(2), processor(3), sink(4)],
+        connections: vec![conn(0, 1), conn(0, 2), conn(1, 3), conn(2, 3)],
+    };
+    let edges = edges(&topology);
+    let resources = manager_for(&topology);
+    let invoker = Arc::new(BufferInvoker::new(Arc::clone(&resources), FLOW, N));
+
+    let outcome = run(topology, &invoker, 64).await;
+
+    assert_eq!(outcome.state, FlowState::Completed, "{:?}", outcome.reason);
+    assert_eq!(invoker.completed(), vec![(4, 2 * N as usize)]);
+    assert_torn_down_downstream_first(&invoker, 4, &edges);
+}
+
+/// A sink fed by two sources is completed once, after the longer-lived of
+/// them has finished — not when the first source ends.
+#[tokio::test]
+async fn a_fan_in_completes_its_sink_once_after_every_source_ends() {
+    let topology = FlowTopology {
+        stages: vec![source(1), source(2), sink(3)],
+        connections: vec![conn(0, 2), conn(1, 2)],
+    };
+    let edges = edges(&topology);
+    let resources = manager_for(&topology);
+    let invoker = Arc::new(
+        BufferInvoker::new(Arc::clone(&resources), FLOW, 0)
+            .with_budget(1, 3)
+            .with_budget(2, 6),
+    );
+
+    let outcome = run(topology, &invoker, 64).await;
+
+    assert_eq!(outcome.state, FlowState::Completed, "{:?}", outcome.reason);
+    assert_eq!(invoker.completed(), vec![(3, 9)]);
+    assert_torn_down_downstream_first(&invoker, 3, &edges);
+}
+
+/// A flow that failed has no complete stream to signal, so no sink is told
+/// that it ended well. Every component still releases what it holds.
+#[tokio::test]
+async fn a_failed_fan_out_completes_no_sink_but_tears_every_component_down() {
+    let topology = FlowTopology {
+        stages: vec![source(1), sink(2), sink(3)],
+        connections: vec![conn(0, 1), conn(0, 2)],
+    };
+    let edges = edges(&topology);
+    let resources = manager_for(&topology);
+    let invoker =
+        Arc::new(BufferInvoker::new(Arc::clone(&resources), FLOW, 10).refusing_to_share());
+
+    let outcome = run(topology, &invoker, 64).await;
+
+    assert_eq!(outcome.state, FlowState::Failed);
+    assert!(invoker.completed().is_empty(), "{:?}", invoker.completed());
+    assert_torn_down_downstream_first(&invoker, 3, &edges);
 }
