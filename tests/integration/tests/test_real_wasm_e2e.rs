@@ -1586,6 +1586,145 @@ async fn test_real_sink_that_cannot_complete_fails_the_flow() {
 }
 
 // ===========================================================================
+// A sink that asks to pause
+// ===========================================================================
+//
+// A sink answers each push `ready` or `pause`, and the contract defines
+// `pause` as "accepted, but pause upstream delivery". The runtime used to
+// discard the answer and deliver the next element at once.
+
+/// Source → sink, as a flow definition: the source emits `count` elements
+/// into a queue of `queue_depth`, and the echo sink is initialised with
+/// `sink_config`.
+fn source_to_sink_flow(
+    count: u64,
+    queue_depth: usize,
+    sink_config: String,
+) -> torvyn_config::FlowDef {
+    use std::collections::BTreeMap;
+    use torvyn_config::{EdgeDef, EdgeEndpoint, FlowDef, NodeDef};
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        "source".to_owned(),
+        NodeDef {
+            component: file_uri(echo_source_wasm()),
+            interface: "torvyn:streaming/source".to_owned(),
+            config: Some(format!("{{\"count\":{count}}}")),
+            ..NodeDef::default()
+        },
+    );
+    nodes.insert(
+        "sink".to_owned(),
+        NodeDef {
+            component: file_uri(echo_sink_wasm()),
+            interface: "torvyn:streaming/sink".to_owned(),
+            config: Some(sink_config),
+            ..NodeDef::default()
+        },
+    );
+    FlowDef {
+        nodes,
+        edges: vec![EdgeDef {
+            from: EdgeEndpoint {
+                node: "source".to_owned(),
+                port: "output".to_owned(),
+            },
+            to: EdgeEndpoint {
+                node: "sink".to_owned(),
+                port: "input".to_owned(),
+            },
+            queue_depth: Some(queue_depth),
+            backpressure: None,
+        }],
+        ..FlowDef::default()
+    }
+}
+
+/// A real sink that answers every push with `pause`, run the way `torvyn
+/// run` runs a flow, is held back as the contract says: each element waits
+/// out the pause that followed the one before, each pause twice as long as
+/// the last; the queue in front of the sink fills; and the backpressure that
+/// follows holds the source back. Every element still arrives — the sink,
+/// told to expect them, checks when it is completed.
+#[tokio::test]
+async fn a_real_sink_that_answers_pause_is_held_back_and_still_gets_every_element() {
+    use torvyn_host::HostBuilder;
+    use torvyn_types::{DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS, DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS};
+
+    const N: u64 = 10;
+    const QUEUE_DEPTH: usize = 4;
+
+    let mut host = HostBuilder::new()
+        .with_flow_definition(
+            "pausing",
+            source_to_sink_flow(
+                N,
+                QUEUE_DEPTH,
+                format!("{{\"expect\":{N},\"pause_every\":1}}"),
+            ),
+        )
+        .build()
+        .await
+        .expect("host must build");
+
+    let started = std::time::Instant::now();
+    let flow_id = host.start_flow("pausing").await.expect("flow must start");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let final_state = loop {
+        let state = host
+            .flow_state(flow_id)
+            .await
+            .expect("the started flow must be known to the host");
+        if state.is_terminal() {
+            break state;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "flow did not reach a terminal state within 60s (last: {state:?})",
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let elapsed = started.elapsed();
+
+    assert_eq!(final_state, FlowState::Completed);
+
+    // The sink paused after each element. The pause after the last one
+    // delays nothing; each of the others delayed the next element by twice
+    // the one before, from the initial backoff.
+    let least: Duration = (0..N - 1)
+        .map(|k| {
+            let wait = DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS << k;
+            Duration::from_millis(wait.min(DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS))
+        })
+        .sum();
+    assert!(
+        elapsed >= least,
+        "the sink's pauses add up to {least:?}, but the flow took {elapsed:?}"
+    );
+
+    let snapshot = host
+        .observability()
+        .snapshot(flow_id)
+        .expect("a completed flow must have recorded metrics");
+    assert_eq!(snapshot.elements_delivered, N);
+    assert_eq!(snapshot.errors_total, 0);
+    let [stream] = snapshot.streams.as_slice() else {
+        panic!("one edge, one stream: {:?}", snapshot.streams);
+    };
+    assert_eq!(
+        stream.queue_depth_peak, QUEUE_DEPTH as u64,
+        "the queue in front of a paused sink must fill"
+    );
+    assert!(
+        stream.backpressure_events >= 1,
+        "a full queue must engage backpressure: {stream:?}"
+    );
+
+    let _ = host.shutdown().await;
+}
+
+// ===========================================================================
 // Network capabilities
 // ===========================================================================
 //

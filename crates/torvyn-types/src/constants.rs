@@ -57,6 +57,17 @@ pub const DEFAULT_COMPONENT_TIMEOUT_MS: u64 = 5_000;
 /// Per Doc 04, Section 6.5: 5 seconds.
 pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 5_000;
 
+/// How long a sink that answers a push with `pause` first goes without an
+/// element, in milliseconds.
+///
+/// Each consecutive `pause` doubles the wait, up to
+/// [`DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS`]; a `ready` answer resets it.
+pub const DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS: u64 = 1;
+
+/// The longest a sink that keeps answering `pause` goes without an element,
+/// in milliseconds.
+pub const DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS: u64 = 1_000;
+
 /// Default cooperative cancellation timeout in milliseconds.
 ///
 /// Per Doc 04, Section 6.5: 1 second.
@@ -104,6 +115,17 @@ mod tests {
     fn test_hot_path_budget_is_5_microseconds() {
         let budget = MAX_HOT_PATH_NS;
         assert_eq!(budget, 5_000);
+    }
+
+    #[test]
+    fn test_sink_pause_backoff_is_bounded_and_ordered() {
+        const _: () = {
+            assert!(DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS > 0);
+            assert!(DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS <= DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS);
+            // A paused sink is waited for while its flow drains, so its
+            // longest wait must fit inside the drain window.
+            assert!(DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS < DEFAULT_DRAIN_TIMEOUT_MS);
+        };
     }
 
     #[test]

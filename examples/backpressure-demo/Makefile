@@ -1,24 +1,27 @@
-.PHONY: build run clean check trace
+.PHONY: build run trace bench check clean
 
-# Build both components to WebAssembly.
+# Build both components to WebAssembly, into .torvyn/build.
 build:
-	torvyn check
-	cd components/fast-source && cargo component build --release
-	cd components/slow-sink && cargo component build --release
+	torvyn build
 
 # Run the pipeline.
 run: build
-	torvyn run flow.main
+	torvyn run
 
-# Run with tracing to observe backpressure events.
+# Run with tracing; --show-backpressure adds each stream's backpressure.
 trace: build
-	torvyn trace flow.main
+	torvyn trace --show-backpressure --limit 3
+
+# Report throughput, latency, backpressure events and each queue's peak.
+bench: build
+	torvyn bench --warmup 0s
 
 # Validate contracts and topology without running.
 check:
 	torvyn check
-	torvyn link flow.main
+	torvyn link
 
 clean:
+	rm -rf .torvyn
 	cd components/fast-source && cargo clean
 	cd components/slow-sink && cargo clean

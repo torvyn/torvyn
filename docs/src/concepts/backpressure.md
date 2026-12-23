@@ -6,7 +6,7 @@ Backpressure is the mechanism by which a slow consumer tells a fast producer to 
 
 Without backpressure, a producer that outpaces its consumer fills an ever-growing queue until the system runs out of memory. With backpressure, the queue has a bounded capacity, and when that capacity is reached, the producer is suspended until the consumer catches up. Memory usage becomes deterministic and bounded.
 
-In Torvyn, backpressure is not optional. It is built into the stream semantics and the reactor's scheduling model. Every stream connection between components has a bounded queue with a configurable backpressure policy. The runtime enforces these policies automatically — components do not need to implement backpressure logic themselves.
+In Torvyn, backpressure is not optional. It is built into the stream semantics and the reactor's scheduling model. Every stream connection between components has a bounded queue, and the runtime enforces it automatically — components do not need to implement backpressure logic themselves. A sink can also ask for it explicitly, by answering a push with `pause` (see [When a Sink Asks to Pause](#when-a-sink-asks-to-pause)).
 
 ## How Torvyn Implements Backpressure
 
@@ -16,7 +16,9 @@ When a consumer processes an element, it replenishes one demand credit. When a p
 
 When a flow starts, the reactor grants each stream an initial demand equal to the stream's queue capacity. This allows the pipeline to fill up without waiting for explicit demand signals, avoiding a cold-start latency penalty.
 
-Demand propagation follows the pipeline graph from consumer to producer. In a multi-stage pipeline (A → B → C → D), if D (the sink) is slow, the backpressure cascades through the entire pipeline: queue C→D fills, C is suspended, queue B→C fills, B is suspended, queue A→B fills, A (the source) is suspended. The entire pipeline is now backpressured, with bounded queue depths at every stage.
+Demand propagation follows the pipeline graph from consumer to producer. In a multi-stage pipeline (A → B → C → D), if D (the sink) cannot take more, the backpressure cascades through the entire pipeline: queue C→D fills, C is suspended, queue B→C fills, B is suspended, queue A→B fills, A (the source) is suspended. The entire pipeline is now backpressured, with bounded queue depths at every stage.
+
+A stage that is merely slow does not fill its queue. A flow's driver runs one stage at a time and runs a consumer whenever it has input, so the stages upstream of a slow sink simply run at its pace, one element at a time. Queues fill when a consumer cannot be run — when a sink has [asked to pause](#when-a-sink-asks-to-pause), or when the queue after it is itself full.
 
 ### Backpressure State Machine
 
@@ -70,14 +72,14 @@ graph LR
     style A fill:#CA8A04,stroke:#a87003,color:#fff
 ```
 
-When the Sink (D) is slow: Queue C→D fills → C is suspended → Queue B→C fills → B is suspended → Queue A→B fills → Source (A) is suspended. The entire pipeline is backpressured with bounded queue depths at every stage.
+When the Sink (D) asks to pause: Queue C→D fills → C is suspended → Queue B→C fills → B is suspended → Queue A→B fills → Source (A) is suspended. The entire pipeline is backpressured with bounded queue depths at every stage.
 
 ### The High/Low Watermark Mechanism
 
 Backpressure uses hysteresis to prevent rapid oscillation between pressured and unpressured states:
 
 - **Backpressure activates** when the queue reaches capacity (the high watermark, effectively 100%).
-- **Backpressure deactivates** when the queue drops below the low watermark (default: 50% of capacity).
+- **Backpressure deactivates** when the queue drops below the low watermark (half its capacity).
 
 Without this hysteresis, a system where the consumer is only slightly slower than the producer would oscillate between backpressured and normal on every single element. The watermark gap provides a stability band.
 
@@ -173,32 +175,40 @@ A source feeding several streams is congested while any of them is. It receives 
 
 For fan-in topologies (multiple producers, one consumer), each upstream stream maintains independent demand. A consumer with several inputs takes them in rotation, and when more than one source is ready to be pulled they are pulled in rotation too, so no branch waits on another for more than one element per competitor. Priority-based merging is not implemented.
 
-## Configuring Backpressure Policies
+## When a Sink Asks to Pause
 
-Each stream in a pipeline can be configured with a `BackpressurePolicy` that dictates behavior when the queue is full:
+A sink answers every `push` with `ready` or `pause`. Both mean the element was accepted; `pause` adds that the sink wants no more for now — because, say, the system it writes to is pushing back on it, or it is busy flushing a batch.
 
-| Policy | Behavior | Data Loss | Use Case |
-|--------|----------|-----------|----------|
-| `Block` (default) | Suspend the producer until the consumer frees capacity. | None | Correctness-critical pipelines where every element must be processed. |
-| `DropOldest` | Remove the oldest element in the queue to make room. | Yes (oldest) | Real-time workloads where freshness matters more than completeness (e.g., live sensor data). |
-| `DropNewest` | Reject the new element. The producer continues. | Yes (newest) | Rate-limiting scenarios where the latest burst can be safely discarded. |
-| `Error` | Return an error to the producer, propagated as a `ProcessError`. | None (but stops) | Pipelines where backpressure indicates a fundamental problem that should halt processing. |
-| `RateLimit { max_elements_per_second }` | Delay the producer to maintain a maximum throughput. | None | Pipelines that need predictable throughput without suspension. |
+The flow driver honours `pause` by delivering nothing more to that sink for a while:
 
-Policies are configured per-stream in the pipeline definition within `Torvyn.toml`:
+- The first `pause` holds the sink back for 1 ms.
+- Each further `pause` in a row doubles the wait, up to 1 s.
+- A `ready` answer resets the next wait to 1 ms.
+
+These are minimums: the runtime's timers tick in milliseconds, so a wait can run a little long.
+
+While the sink is held back, elements bound for it wait in its input queue. Once that queue is full, the backpressure described above takes over: the stage feeding the sink is no longer scheduled, and if the pause lasts long enough the queues upstream fill in turn and the source is told `pause` through `notify-backpressure`. A paused sink slows its pipeline exactly as a slow sink would, and nothing is dropped. In a fan-out, the producer waits for a paused branch as it waits for a slow one.
+
+The contract gives a sink no way to announce that it is ready again other than answering a later `push` with `ready`. That is why the wait is timed: the driver offers the sink another element when the wait ends, soon enough to recover quickly from a brief pause, and less and less often while the sink stays paused.
+
+A pause does not hold up the end of a flow. If nothing is left in a paused sink's stream, the flow finishes and the sink is completed at once. If the flow is stopped — `torvyn run --timeout`, Ctrl+C — while a sink is paused, what is already queued for the sink is delivered once the pause ends, provided that is within the drain timeout (5 s); anything still queued then is discarded, as for any drain that runs out of time.
+
+The waits cannot be set in `Torvyn.toml`. A flow built directly through the reactor API sets them with `FlowConfig::sink_pause`.
+
+## Configuring Queues
+
+Every queue holds 64 elements unless its edge sets `queue_depth`:
 
 ```toml
-[runtime.backpressure]
-default_queue_depth = 64
-default_policy = "block"
-low_watermark_ratio = 0.5
-
-# Override for a specific stream
-[flow.main.edges.transform-to-sink.backpressure]
+[[flow.main.edges]]
+from = { node = "transform", port = "output" }
+to = { node = "sink", port = "input" }
 queue_depth = 256
-policy = "drop-oldest"
-low_watermark_ratio = 0.25
 ```
+
+A full queue blocks the stage feeding it, and backpressure is released once the queue has drained to half its capacity.
+
+> **Parsed, not yet applied.** The configuration schema also accepts a queue-full policy, `backpressure_policy` — `block-producer`, `drop-oldest`, `drop-newest` or `error` — under `[runtime.backpressure]` and on an edge (`backpressure = { backpressure_policy = "drop-oldest" }`), and a default queue depth, `default_queue_depth`, under `[runtime.backpressure]` and `[flow.<name>]`. The runtime does not act on these yet: every full queue blocks its producer whatever its policy, and a queue's depth is its edge's `queue_depth` or 64. The low watermark is fixed at half the capacity.
 
 ## Observing Backpressure in Production
 
@@ -214,18 +224,14 @@ Torvyn exposes several metrics and diagnostic tools for understanding backpressu
 
 **In `torvyn trace` output:** With `--show-backpressure`, trace output highlights backpressure events inline with element processing, showing which stream triggered, how long the producer was suspended, and how many elements were drained before the pressure was relieved.
 
-**Via the inspection API:** The `GET /flows/{flow_id}` endpoint returns current queue depths and backpressure state for every stream in the flow.
-
 ## Common Backpressure Patterns and Anti-Patterns
 
-**Pattern: End-to-end bounded memory.** With the `Block` policy, total pipeline memory is deterministic: `Σ(queue_capacity × max_element_size)` for all streams. This is the recommended default for production pipelines where correctness matters more than drop tolerance.
+**Pattern: End-to-end bounded memory.** Because a full queue blocks its producer, total pipeline memory is bounded: `Σ(queue_capacity × max_element_size)` over all streams.
 
-**Pattern: Fresh-data preference.** For live data feeds (sensor streams, market data), use `DropOldest` to ensure the consumer always processes the most recent data when it falls behind.
+**Pattern: A sink that knows it is falling behind.** A sink writing to a system that signals overload — a rate-limited API, a database applying its own backpressure — can answer `pause` while that lasts, instead of blocking inside `push`. Blocking ties up the flow's task for as long as the sink waits, and a `push` that outlasts the component invocation timeout fails the flow; a `pause` returns at once, and the backpressure that follows holds the pipeline back.
 
 **Pattern: Backpressure-driven autoscaling.** Monitor `stream.backpressure.duration_ns` over time. Sustained backpressure on a specific stream indicates that the downstream component is the bottleneck. This metric can drive operational decisions about resource allocation.
 
 **Anti-pattern: Unbounded queues.** Setting `queue_depth` to an extremely large value (e.g., 1,000,000) effectively disables backpressure and returns to the failure mode of unbounded queue growth. If you find yourself setting very large queue depths, reconsider whether the pipeline topology or component performance should be addressed instead.
 
 **Anti-pattern: Ignoring backpressure metrics.** Backpressure events are not errors — they are a healthy signal that the system is self-regulating. However, persistent backpressure indicates a capacity imbalance. Monitor and investigate pipelines where backpressure events are sustained.
-
-**Anti-pattern: Over-aggressive watermarks.** Setting the low watermark very high (e.g., 0.95) reduces the hysteresis band and can cause rapid oscillation. The default of 0.5 provides a stable equilibrium for most workloads.

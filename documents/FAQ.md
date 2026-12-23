@@ -512,6 +512,12 @@ Here's what actually happens:
 
 **In short:** backpressure is enforced by the reactor, not by components. A component that ignores the `notify-backpressure` callback experiences no adverse effects --- it simply won't be invoked until downstream has capacity.
 
+### How does a sink slow its upstream down?
+
+By answering `push` with `pause` instead of `ready`. The element is accepted either way; `pause` asks the runtime to hold back the next one. The flow driver then delivers nothing to that sink for 1 ms, doubling with each consecutive `pause` up to 1 s, and a `ready` answer resets the wait to 1 ms. Elements bound for the sink wait in its input queue meanwhile; once that queue is full, ordinary backpressure takes over and the stages feeding it --- ultimately the source --- stop being scheduled. Nothing is dropped. If the flow is stopped while the sink is paused, what is queued for it is still delivered once the pause ends, within the drain timeout.
+
+> **Source:** [crates/torvyn-reactor/src/sink_pause.rs](../crates/torvyn-reactor/src/sink_pause.rs); [concepts/backpressure.md](../docs/src/concepts/backpressure.md).
+
 > **Source:** [04_reactor_and_scheduling.md](../docs/design/04_reactor_and_scheduling.md), Sections 3--5; [concepts.md](concepts.md), Section 5.
 
 ---

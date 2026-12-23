@@ -31,8 +31,13 @@ use crate::queue::PushResult;
 use crate::scheduling::{
     DemandDrivenPolicy, SchedulingPolicy, StageAction, StageExecution, StreamIndex,
 };
+use crate::sink_pause::SinkPauses;
 use crate::stream::{StreamElementRef, StreamState};
 use crate::topology::FlowTopology;
+
+/// How long the driver waits before looking again when no stage is ready and
+/// no sink is paused.
+const IDLE_POLL: Duration = Duration::from_micros(50);
 
 // ---------------------------------------------------------------------------
 // FlowOutcome
@@ -212,6 +217,10 @@ pub struct FlowDriver<I: ComponentInvoker, E: EventSink> {
     /// together, so the driver remembers what it last said rather than
     /// relaying each stream's transitions. `false` for every other stage.
     sources_paused: Vec<bool>,
+    /// Sinks that answered a push with `pause`, and when each may next
+    /// receive an element. The scheduler passes over a sink while it is
+    /// paused here.
+    sink_pauses: SinkPauses,
     /// Timestamp when the flow entered Running state.
     started_at: Option<Instant>,
     /// Sequence counter for element metadata assignment.
@@ -261,6 +270,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         let scheduler = DemandDrivenPolicy::new(&config.topology);
         let component_metrics = vec![ComponentMetrics::new(); config.topology.stages.len()];
         let sources_paused = vec![false; config.topology.stages.len()];
+        let sink_pauses = SinkPauses::new(config.topology.stages.len(), config.sink_pause);
         let yield_ctrl = YieldController::new(
             config.priority.elements_per_yield(),
             config.yield_config.time_quantum,
@@ -283,6 +293,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             event_tx,
             state: FlowState::Instantiated,
             sources_paused,
+            sink_pauses,
             started_at: None,
             next_global_sequence: 0,
             epoch_anchor: None,
@@ -339,7 +350,9 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                 break;
             }
 
-            // 2. Select next ready stage.
+            // 2. Select next ready stage, once any sink whose pause is over
+            //    may be chosen again.
+            self.resume_due_sinks();
             match self
                 .scheduler
                 .next_ready_stage(&self.topology, &self.streams, &self.stream_index)
@@ -413,7 +426,13 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                         break;
                     }
 
-                    // Wait for something to happen.
+                    // Wait for something to happen. With a sink paused,
+                    // nothing can until its pause ends: no stage is ready,
+                    // and only the driver runs components.
+                    let wake_at = self
+                        .sink_pauses
+                        .earliest()
+                        .unwrap_or_else(|| tokio::time::Instant::now() + IDLE_POLL);
                     tokio::select! {
                         _ = self.cancellation.cancelled() => {
                             debug!(flow_id = %self.flow_id, "cancelled while waiting");
@@ -432,7 +451,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                         // In a real implementation, we'd wait on a Notify
                         // from the resource manager or external I/O.
                         // For v1, we yield briefly and re-check.
-                        _ = tokio::time::sleep(Duration::from_micros(50)) => {
+                        _ = tokio::time::sleep_until(wake_at) => {
                             continue;
                         }
                     }
@@ -1044,7 +1063,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             payload: elem_ref.buffer_handle,
         };
 
-        let _signal = tokio::time::timeout(
+        let signal = tokio::time::timeout(
             self.timeouts.component_invocation_timeout,
             self.invoker
                 .invoke_push(instance, component_id, stream_element),
@@ -1065,9 +1084,58 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         self.event_sink
             .record_flow_latency(self.flow_id, latency_ns);
 
-        // Backpressure signal from sink is handled by the check_backpressure_all
-        // method which runs after every stage execution.
+        self.record_sink_signal(stage_idx, component_id, signal);
         Ok(())
+    }
+
+    /// Act on a sink's answer to a push.
+    ///
+    /// `pause` means the sink took the element but wants no more for now, so
+    /// it is passed over until its backoff ends — longer with each `pause` in
+    /// a row, back to the shortest after a `ready`. Elements bound for it
+    /// wait in its input queue meanwhile, and once that fills, the queue's
+    /// backpressure holds back whatever feeds it, as it would for a sink
+    /// that was merely slow. The signal used to be discarded, and a sink had
+    /// no way to slow its upstream down.
+    ///
+    /// # HOT PATH — called per element a sink accepts; a `ready` answer
+    /// costs a comparison.
+    #[inline]
+    fn record_sink_signal(
+        &mut self,
+        stage_idx: usize,
+        component_id: ComponentId,
+        signal: BackpressureSignal,
+    ) {
+        match signal {
+            BackpressureSignal::Ready => self.sink_pauses.ready(stage_idx),
+            BackpressureSignal::Pause => {
+                let wait = self
+                    .sink_pauses
+                    .pause(stage_idx, tokio::time::Instant::now());
+                self.scheduler.pause(stage_idx);
+                debug!(
+                    flow_id = %self.flow_id,
+                    component = %component_id,
+                    wait = ?wait,
+                    "sink asked to pause"
+                );
+            }
+        }
+    }
+
+    /// Let the scheduler choose again every sink whose pause is over.
+    ///
+    /// # HOT PATH — called per scheduling decision; checks an `Option`
+    /// unless a sink is paused.
+    #[inline]
+    fn resume_due_sinks(&mut self) {
+        if self.sink_pauses.earliest().is_none() {
+            return;
+        }
+        let scheduler = &mut self.scheduler;
+        self.sink_pauses
+            .resume_due(tokio::time::Instant::now(), |stage| scheduler.resume(stage));
     }
 
     /// Check all streams for backpressure transitions.
@@ -1239,11 +1307,15 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     ///
     /// Called during the draining phase. Processes remaining elements
     /// with a bounded timeout.
+    ///
+    /// A paused sink is waited for, within the same bound: it has asked for
+    /// time, not to lose what is queued for it.
     async fn drain_queues(&mut self) {
-        let drain_deadline = Instant::now() + self.timeouts.drain_timeout;
+        let drain_deadline = tokio::time::Instant::now() + self.timeouts.drain_timeout;
 
-        while Instant::now() < drain_deadline {
+        while tokio::time::Instant::now() < drain_deadline {
             // Try to process one more element.
+            self.resume_due_sinks();
             match self
                 .scheduler
                 .next_ready_stage(&self.topology, &self.streams, &self.stream_index)
@@ -1275,7 +1347,20 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                     }
                     tokio::task::yield_now().await;
                 }
-                None => break, // Nothing left to process
+                None => {
+                    // Nothing is ready. If elements are still queued, a
+                    // paused sink is what holds them: no other stage can be
+                    // stuck while the flow drains, since sources run no more
+                    // and every other stage is ready whenever it has input
+                    // and its outputs have room.
+                    let queued = self.streams.iter().any(|s| !s.queue.is_empty());
+                    match self.sink_pauses.earliest() {
+                        Some(resume_at) if queued => {
+                            tokio::time::sleep_until(resume_at.min(drain_deadline)).await;
+                        }
+                        _ => break, // Nothing left to process
+                    }
+                }
             }
         }
 
@@ -1310,7 +1395,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{FlowConfig, StreamConfig};
+    use crate::config::{FlowConfig, SinkPauseConfig, StreamConfig};
     use crate::topology::{StageDefinition, StreamConnection};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1338,6 +1423,19 @@ mod tests {
         Hang,
     }
 
+    /// When a sink answers a push with `pause`: given how many elements it
+    /// had accepted before this one, whether it pauses after this one.
+    type PausePlan = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+    /// An element a sink accepted, and when.
+    #[derive(Clone, Copy, Debug)]
+    struct Delivery {
+        sink: ComponentId,
+        /// The element's position in its source's output, from 0.
+        element: u32,
+        at: tokio::time::Instant,
+    }
+
     /// A test invoker that produces a finite number of elements from the
     /// source, does passthrough processing, and accepts all sink pushes.
     struct TestInvoker {
@@ -1362,6 +1460,10 @@ mod tests {
         completions: std::sync::Mutex<std::collections::HashMap<ComponentId, Completion>>,
         /// Whether `teardown` never returns.
         teardown_hangs: AtomicBool,
+        /// Sinks that answer some pushes with `pause`, and which.
+        pause_plans: std::sync::Mutex<std::collections::HashMap<ComponentId, PausePlan>>,
+        /// Elements sinks accepted, in the order they accepted them.
+        deliveries: std::sync::Mutex<Vec<Delivery>>,
     }
 
     impl TestInvoker {
@@ -1375,7 +1477,46 @@ mod tests {
                 calls: std::sync::Mutex::new(Vec::new()),
                 completions: std::sync::Mutex::new(std::collections::HashMap::new()),
                 teardown_hangs: AtomicBool::new(false),
+                pause_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
+                deliveries: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        /// This invoker, with `sink` answering `pause` after the elements
+        /// for which `when`, given how many it had accepted before, is true.
+        fn pausing(self, sink: u64, when: impl Fn(u64) -> bool + Send + Sync + 'static) -> Self {
+            self.pause_plans
+                .lock()
+                .expect("test mutex")
+                .insert(ComponentId::new(sink), Arc::new(when));
+            self
+        }
+
+        /// The elements `sink` accepted, in order, and when.
+        fn deliveries_to(&self, sink: u64) -> Vec<Delivery> {
+            self.deliveries
+                .lock()
+                .expect("test mutex")
+                .iter()
+                .filter(|delivery| delivery.sink == ComponentId::new(sink))
+                .copied()
+                .collect()
+        }
+
+        /// The elements `sink` accepted, in order.
+        fn elements_delivered_to(&self, sink: u64) -> Vec<u32> {
+            self.deliveries_to(sink)
+                .iter()
+                .map(|delivery| delivery.element)
+                .collect()
+        }
+
+        /// How long `sink` went between each element it accepted and the next.
+        fn gaps_at(&self, sink: u64) -> Vec<Duration> {
+            self.deliveries_to(sink)
+                .windows(2)
+                .map(|pair| pair[1].at - pair[0].at)
+                .collect()
         }
 
         /// This invoker, with `sink`'s `complete` behaving as `completion`.
@@ -1492,7 +1633,7 @@ mod tests {
             &self,
             _instance: &mut ComponentInstance,
             component_id: ComponentId,
-            _element: StreamElement,
+            element: StreamElement,
         ) -> Result<BackpressureSignal, ProcessError> {
             self.calls
                 .lock()
@@ -1501,7 +1642,30 @@ mod tests {
             if self.should_error.load(Ordering::Acquire) {
                 return Err(self.current_error());
             }
-            Ok(BackpressureSignal::Ready)
+            let accepted_before = {
+                let mut deliveries = self.deliveries.lock().expect("test mutex");
+                let accepted_before = deliveries
+                    .iter()
+                    .filter(|delivery| delivery.sink == component_id)
+                    .count() as u64;
+                deliveries.push(Delivery {
+                    sink: component_id,
+                    element: element.payload.resource_id().index(),
+                    at: tokio::time::Instant::now(),
+                });
+                accepted_before
+            };
+            let pauses = self
+                .pause_plans
+                .lock()
+                .expect("test mutex")
+                .get(&component_id)
+                .is_some_and(|when| when(accepted_before));
+            Ok(if pauses {
+                BackpressureSignal::Pause
+            } else {
+                BackpressureSignal::Ready
+            })
         }
 
         async fn invoke_complete(
@@ -2704,6 +2868,18 @@ mod tests {
         configure: impl FnOnce(&mut FlowConfig),
         cancellation: FlowCancellation,
     ) -> (FlowState, Option<CancellationReason>, FlowCompletionStats) {
+        run_to_end_with_capacity(flow_id, topology, 64, invoker, configure, cancellation).await
+    }
+
+    /// [`run_to_end`], with every queue holding at most `capacity` elements.
+    async fn run_to_end_with_capacity(
+        flow_id: u64,
+        topology: FlowTopology,
+        capacity: usize,
+        invoker: &Arc<TestInvoker>,
+        configure: impl FnOnce(&mut FlowConfig),
+        cancellation: FlowCancellation,
+    ) -> (FlowState, Option<CancellationReason>, FlowCompletionStats) {
         topology.validate().unwrap();
         let flow_id = FlowId::new(flow_id);
         let mut config = FlowConfig::default_with_topology(topology.clone());
@@ -2713,7 +2889,7 @@ mod tests {
             flow_id,
             config,
             make_instances(&topology).await,
-            make_streams(&topology, flow_id),
+            make_streams_with_capacity(&topology, flow_id, capacity),
             Arc::clone(invoker),
             NoopEventSink,
             cancellation.clone(),
@@ -3179,6 +3355,382 @@ mod tests {
                 Call::Teardown(ComponentId::new(2)),
                 Call::Teardown(ComponentId::new(1)),
             ]
+        );
+    }
+
+    // -- A sink that answers `pause` --
+    //
+    // These run on a paused clock: the runtime jumps to the next timer
+    // whenever every task is waiting, so a pause costs no real time and every
+    // instant recorded is exact.
+
+    /// Two stages: a source of `elements` elements feeding the sink, 2.
+    fn source_to_sink() -> FlowTopology {
+        FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2)],
+            connections: vec![conn(0, 1)],
+        }
+    }
+
+    /// Set the sink pause backoff of a flow to `initial`, doubling to `max`.
+    fn backoff(initial: Duration, max: Duration) -> impl FnOnce(&mut FlowConfig) {
+        move |config| {
+            config.sink_pause = SinkPauseConfig {
+                initial_backoff: initial,
+                max_backoff: max,
+            }
+        }
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// More elements than a paused flow gets through, for a test that stops
+    /// the flow while its sink is paused. Not endless: should the driver
+    /// ignore the pause, the flow then ends and the test fails, rather than
+    /// running forever on a clock that only advances when the driver waits.
+    const PLENTY: u64 = 1_000;
+
+    /// The sink-side half of the contract's backpressure: `pause` means
+    /// "accepted, but pause upstream delivery". The answer used to be
+    /// discarded, and the next element followed at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_sink_that_asks_to_pause_gets_nothing_until_its_pause_ends() {
+        let invoker = Arc::new(TestInvoker::new(20).pausing(2, |accepted| accepted == 4));
+
+        let (state, _, _) = run_to_end(
+            60,
+            source_to_sink(),
+            &invoker,
+            backoff(10 * MS, 1_000 * MS),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(
+            invoker.elements_delivered_to(2),
+            (0..20).collect::<Vec<_>>()
+        );
+        let gaps = invoker.gaps_at(2);
+        assert!(
+            gaps[4] >= 10 * MS && gaps[4] < 20 * MS,
+            "the sink paused after its fifth element, yet the sixth followed after {:?}",
+            gaps[4]
+        );
+        for (k, gap) in gaps.iter().enumerate().filter(|&(k, _)| k != 4) {
+            assert!(
+                *gap < MS,
+                "element {} waited {gap:?} after a `ready`",
+                k + 1
+            );
+        }
+    }
+
+    /// A sink that keeps answering `pause` waits twice as long each time, up
+    /// to the maximum, and one `ready` starts it over.
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_pauses_back_off_to_the_maximum_and_ready_starts_over() {
+        // Pauses after its first six elements, and again after its ninth.
+        let invoker =
+            Arc::new(TestInvoker::new(12).pausing(2, |accepted| accepted < 6 || accepted == 8));
+
+        let (state, _, _) = run_to_end(
+            61,
+            source_to_sink(),
+            &invoker,
+            backoff(10 * MS, 40 * MS),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        let expected = [10, 20, 40, 40, 40, 40, 0, 0, 10, 0, 0].map(|ms| ms * MS);
+        let gaps = invoker.gaps_at(2);
+        assert_eq!(gaps.len(), expected.len());
+        for (k, (gap, expected)) in gaps.iter().zip(expected).enumerate() {
+            assert!(
+                *gap >= expected && *gap < expected + 5 * MS,
+                "element {} followed after {gap:?}, not {expected:?}: {gaps:?}",
+                k + 1
+            );
+        }
+    }
+
+    /// While the sink is paused its queue fills, and from there the
+    /// backpressure a slow sink would cause takes over: the source is no
+    /// longer pulled, and hears `pause` and then `ready`.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_sink_fills_its_queue_and_holds_its_source_back() {
+        const CAPACITY: usize = 4;
+        let invoker = Arc::new(TestInvoker::new(20).pausing(2, |accepted| accepted == 0));
+
+        let (state, _, stats) = run_to_end_with_capacity(
+            62,
+            source_to_sink(),
+            CAPACITY,
+            &invoker,
+            backoff(10 * MS, 1_000 * MS),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        let stream = &stats.stream_stats[&StreamId::new(0)];
+        assert_eq!(stream.peak_queue_depth, CAPACITY as u32);
+        assert_eq!(stream.backpressure_events, 1);
+        assert_eq!(
+            invoker.backpressure_signals(),
+            vec![
+                (ComponentId::new(1), BackpressureSignal::Pause),
+                (ComponentId::new(1), BackpressureSignal::Ready),
+            ]
+        );
+        assert_eq!(
+            invoker.elements_delivered_to(2),
+            (0..20).collect::<Vec<_>>()
+        );
+    }
+
+    /// The same flow without the pause never fills its queue, which is why
+    /// the backpressure above is the pause's doing.
+    #[tokio::test(start_paused = true)]
+    async fn a_sink_that_never_pauses_never_fills_its_queue() {
+        let invoker = Arc::new(TestInvoker::new(20));
+
+        let (state, _, stats) = run_to_end_with_capacity(
+            63,
+            source_to_sink(),
+            4,
+            &invoker,
+            |_| {},
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        let stream = &stats.stream_stats[&StreamId::new(0)];
+        assert_eq!(stream.peak_queue_depth, 1);
+        assert_eq!(stream.backpressure_events, 0);
+        assert!(invoker.backpressure_signals().is_empty());
+    }
+
+    /// Pausing loses nothing and reorders nothing, through a processor and
+    /// over many rounds of backpressure; and the sink is completed after its
+    /// last element, as ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_sink_that_pauses_often_still_gets_every_element_in_order() {
+        const ELEMENTS: u64 = 60;
+        let invoker = Arc::new(TestInvoker::new(ELEMENTS).pausing(3, |accepted| accepted % 3 == 2));
+
+        let (state, reason, stats) = run_to_end_with_capacity(
+            64,
+            three_stage(),
+            4,
+            &invoker,
+            backoff(MS, 8 * MS),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(reason, Some(CancellationReason::SourceComplete));
+        assert_eq!(
+            invoker.elements_delivered_to(3),
+            (0..ELEMENTS as u32).collect::<Vec<_>>()
+        );
+        assert!(
+            invoker.completed_after_every_push(),
+            "{:?}",
+            invoker.lifecycle()
+        );
+        assert!(stats.total_backpressure_events > 1, "{stats:?}");
+        let signals = invoker.backpressure_signals();
+        for pair in signals.windows(2) {
+            assert_ne!(pair[0].1, pair[1].1, "{signals:?}");
+        }
+    }
+
+    /// A pause asks for no more elements. When there are none, the flow
+    /// ends at once rather than waiting the pause out.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_after_the_last_element_does_not_hold_up_the_end() {
+        let invoker = Arc::new(TestInvoker::new(3).pausing(2, |accepted| accepted == 2));
+        let started = tokio::time::Instant::now();
+
+        let (state, _, _) = run_to_end(
+            65,
+            source_to_sink(),
+            &invoker,
+            backoff(500 * MS, 500 * MS),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        assert_eq!(invoker.elements_delivered_to(2), vec![0, 1, 2]);
+        assert!(started.elapsed() < 500 * MS, "{:?}", started.elapsed());
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// A flow stopped on request while its sink is paused stops at once,
+    /// and what is already queued for the sink still reaches it, once its
+    /// pause is over: it asked for time, not to lose elements.
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_stopped_during_a_pause_delivers_its_queue_when_the_pause_ends() {
+        const CAPACITY: usize = 4;
+        let invoker = Arc::new(TestInvoker::new(PLENTY).pausing(2, |accepted| accepted == 0));
+        let cancellation = FlowCancellation::new();
+        let stopper = cancellation.clone();
+        let started = tokio::time::Instant::now();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(10 * MS).await;
+            stopper.cancel(CancellationReason::OperatorRequest);
+        });
+
+        let (state, reason, _) = run_to_end_with_capacity(
+            66,
+            source_to_sink(),
+            CAPACITY,
+            &invoker,
+            backoff(50 * MS, 1_000 * MS),
+            cancellation,
+        )
+        .await;
+        stop.await.unwrap();
+
+        assert_eq!(state, FlowState::Cancelled);
+        assert_eq!(reason, Some(CancellationReason::OperatorRequest));
+        // The first element, then the queue that filled behind the pause.
+        assert_eq!(invoker.elements_delivered_to(2), vec![0, 1, 2, 3, 4]);
+        let deliveries = invoker.deliveries_to(2);
+        assert!(deliveries[1].at - started >= 50 * MS);
+        assert!(
+            invoker.completed_after_every_push(),
+            "{:?}",
+            invoker.lifecycle()
+        );
+    }
+
+    /// Waiting for a paused sink while the flow drains is bounded by the
+    /// drain timeout, like any other part of draining: a sink pausing for
+    /// longer than that loses what was queued for it, and the flow still ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_longer_than_the_drain_timeout_does_not_keep_the_flow_alive() {
+        let invoker = Arc::new(TestInvoker::new(PLENTY).pausing(2, |accepted| accepted == 0));
+        let cancellation = FlowCancellation::new();
+        let stopper = cancellation.clone();
+        let started = tokio::time::Instant::now();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(10 * MS).await;
+            stopper.cancel(CancellationReason::OperatorRequest);
+        });
+
+        let (state, _, _) = run_to_end_with_capacity(
+            67,
+            source_to_sink(),
+            4,
+            &invoker,
+            |config| {
+                backoff(Duration::from_secs(600), Duration::from_secs(600))(config);
+                config.timeouts.drain_timeout = 100 * MS;
+            },
+            cancellation,
+        )
+        .await;
+        stop.await.unwrap();
+
+        assert_eq!(state, FlowState::Cancelled);
+        assert_eq!(invoker.elements_delivered_to(2), vec![0]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= 110 * MS && elapsed < 200 * MS,
+            "stopped after 10 ms and drained for at most 100 ms, yet took {elapsed:?}"
+        );
+    }
+
+    /// The flow's deadline is kept while its sink is paused.
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_deadline_passing_during_a_pause_fails_the_flow() {
+        let invoker = Arc::new(TestInvoker::new(PLENTY).pausing(2, |accepted| accepted == 0));
+        let cancellation = FlowCancellation::new();
+        let started = tokio::time::Instant::now();
+
+        let (state, reason, _) = run_to_end_with_capacity(
+            68,
+            source_to_sink(),
+            4,
+            &invoker,
+            |config| {
+                backoff(Duration::from_secs(600), Duration::from_secs(600))(config);
+                config.timeouts.flow_deadline = Some(30 * MS);
+                config.timeouts.drain_timeout = 50 * MS;
+            },
+            cancellation,
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Failed);
+        assert!(
+            matches!(reason, Some(CancellationReason::Timeout { .. })),
+            "{reason:?}"
+        );
+        assert!(started.elapsed() < 200 * MS, "{:?}", started.elapsed());
+        // A failed flow's sinks are not told that their stream completed.
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
+    }
+
+    /// One branch of a fan-out pausing holds back the source feeding both,
+    /// as a slow branch would: the other sink gets no more than the paused
+    /// branch's queue can hold ahead of it. Then both get every element.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_branch_of_a_fan_out_holds_back_its_source() {
+        const CAPACITY: usize = 4;
+        const ELEMENTS: u64 = 12;
+        let invoker = Arc::new(TestInvoker::new(ELEMENTS).pausing(2, |accepted| accepted == 0));
+        let topology = FlowTopology {
+            stages: vec![source_stage(1), sink_stage(2), sink_stage(3)],
+            connections: vec![conn(0, 1), conn(0, 2)],
+        };
+
+        let (state, _, _) = run_to_end_with_capacity(
+            69,
+            topology,
+            CAPACITY,
+            &invoker,
+            backoff(20 * MS, 1_000 * MS),
+            FlowCancellation::new(),
+        )
+        .await;
+
+        assert_eq!(state, FlowState::Completed);
+        let every_element: Vec<u32> = (0..ELEMENTS as u32).collect();
+        assert_eq!(invoker.elements_delivered_to(2), every_element);
+        assert_eq!(invoker.elements_delivered_to(3), every_element);
+
+        let resumed_at = invoker.deliveries_to(2)[1].at;
+        let ahead = invoker
+            .deliveries_to(3)
+            .iter()
+            .filter(|delivery| delivery.at < resumed_at)
+            .count();
+        assert_eq!(
+            ahead,
+            1 + CAPACITY,
+            "while sink 2 was paused, sink 3 should have had the element sink 2 paused \
+             after and the ones queued behind the pause"
         );
     }
 }

@@ -354,7 +354,7 @@ export!(ConsoleSink);
 Key details:
 
 - The sink receives a `StreamElement` with borrowed handles. It reads the payload during the `push` call. After `push` returns, the borrowed handle is no longer valid — the sink must not store it.
-- The `push` function returns a `BackpressureSignal`. Returning `Ready` tells the runtime to continue delivering elements. Returning `Pause` would cause the runtime to pause upstream delivery until the sink signals readiness again. This is Torvyn's built-in backpressure mechanism.
+- The `push` function returns a `BackpressureSignal`. Returning `Ready` tells the runtime to continue delivering elements. Returning `Pause` tells it the element was accepted but the sink needs a moment: the runtime holds back the next element for a short while, longer if the sink keeps answering `Pause`, and the sink's queue fills meanwhile. Once the queue is full, the runtime's backpressure holds back the stages upstream. See [Backpressure](../concepts/backpressure.md#when-a-sink-asks-to-pause).
 - The `complete` function is called once when the upstream flow is finished. Sinks should flush any buffered data here.
 
 ## Step 4: Configure the Pipeline

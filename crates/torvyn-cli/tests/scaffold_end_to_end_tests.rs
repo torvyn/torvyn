@@ -744,6 +744,182 @@ fn a_sink_is_completed_then_torn_down_and_a_failed_flush_fails_the_run() {
     }
 }
 
+/// A sink answering `pause` holds its pipeline back, as the contract says.
+///
+/// `pause` means "accepted, but pause upstream delivery", and the runtime
+/// used to discard it: the next element followed at once, the queue in front
+/// of the sink never held more than one element, and backpressure never
+/// engaged however the sink answered.
+///
+/// The scaffolded sink is patched to ask for a pause after each of its first
+/// six elements when its node is configured with `pause`, so one build serves
+/// a control run and a pausing one, and only the manifest changes between
+/// them. Its queue holds two elements; `bench` reports how full it got.
+#[test]
+fn a_sink_that_answers_pause_holds_its_pipeline_back() {
+    let workspace = TempDir::new().expect("temp workspace");
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["init", "pausing", "--template", "full-pipeline"])
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+    let project = workspace.path().join("pausing");
+
+    let lib_rs = project.join("components/sink/src/lib.rs");
+    let source = std::fs::read_to_string(&lib_rs).expect("read the sink");
+    let declaration = "struct Sink;";
+    let init = "    fn init(_config: String) -> Result<(), ProcessError> {\n\
+                \x20       Ok(())\n\
+                \x20   }";
+    let answer = "        Ok(BackpressureSignal::Ready)";
+    for marker in [declaration, init, answer] {
+        assert_eq!(
+            source.matches(marker).count(),
+            1,
+            "the sink template no longer contains what this test patches ({marker:?}):\n{source}"
+        );
+    }
+    let patched = source
+        .replacen(
+            declaration,
+            "static PAUSE: std::sync::atomic::AtomicBool =\n\
+             \x20   std::sync::atomic::AtomicBool::new(false);\n\
+             static PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n\
+             \n\
+             struct Sink;",
+            1,
+        )
+        .replacen(
+            init,
+            "    fn init(config: String) -> Result<(), ProcessError> {\n\
+             \x20       PAUSE.store(config == \"pause\", std::sync::atomic::Ordering::Relaxed);\n\
+             \x20       Ok(())\n\
+             \x20   }",
+            1,
+        )
+        .replacen(
+            answer,
+            "        let pushed = PUSHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;\n\
+             \x20       if PAUSE.load(std::sync::atomic::Ordering::Relaxed) && pushed <= 6 {\n\
+             \x20           return Ok(BackpressureSignal::Pause);\n\
+             \x20       }\n\
+             \x20       Ok(BackpressureSignal::Ready)",
+            1,
+        );
+    std::fs::write(&lib_rs, patched).expect("write the sink");
+
+    // The sink's queue holds two elements.
+    let manifest_path = project.join("Torvyn.toml");
+    let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let to_sink = "[[flow.main.edges]]\nfrom = { node = \"transform\", port = \"output\" }\n\
+                   to = { node = \"sink\", port = \"input\" }";
+    let sink_node =
+        "[flow.main.nodes.sink]\ncomponent = \"sink\"\ninterface = \"torvyn:streaming/sink\"";
+    for marker in [to_sink, sink_node] {
+        assert!(
+            manifest.contains(marker),
+            "the template no longer contains what this test edits ({marker:?}):\n{manifest}"
+        );
+    }
+    let manifest = manifest.replacen(to_sink, &format!("{to_sink}\nqueue_depth = 2"), 1);
+    std::fs::write(&manifest_path, &manifest).expect("write manifest");
+
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["build"])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+
+    // The control: a sink that never pauses keeps its queue all but empty.
+    let (control_printed, control_queue) = bench_sink_queue(&project);
+    assert!(!control_printed.is_empty(), "the sink printed nothing");
+    assert_eq!(
+        control_queue,
+        SinkQueue {
+            capacity: 2,
+            peak: 1,
+            backpressure_events: 0
+        }
+    );
+
+    // The same pipeline, with the sink pausing.
+    std::fs::write(
+        &manifest_path,
+        manifest.replacen(sink_node, &format!("{sink_node}\nconfig = \"pause\""), 1),
+    )
+    .expect("write manifest");
+    let (printed, queue) = bench_sink_queue(&project);
+    assert_eq!(queue.capacity, 2);
+    assert_eq!(
+        queue.peak, 2,
+        "the queue in front of a paused sink must fill: {queue:?}"
+    );
+    assert!(
+        queue.backpressure_events >= 1,
+        "a full queue must engage backpressure: {queue:?}"
+    );
+    // And the pauses lost and reordered nothing.
+    assert_eq!(printed, control_printed);
+}
+
+/// The queue in front of the sink, as `bench` reports it.
+#[derive(Debug, PartialEq, Eq)]
+struct SinkQueue {
+    capacity: u64,
+    peak: u64,
+    backpressure_events: u64,
+}
+
+/// Benchmark the project until its flow ends, and return what its sink
+/// printed, in order, and how its queue fared.
+fn bench_sink_queue(project: &std::path::Path) -> (Vec<String>, SinkQueue) {
+    let bench = Command::cargo_bin("torvyn")
+        .unwrap()
+        .args([
+            "--format",
+            "json",
+            "bench",
+            "--warmup",
+            "0s",
+            "--duration",
+            "60s",
+        ])
+        .current_dir(project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&bench.get_output().stdout).into_owned();
+    let printed = stdout
+        .lines()
+        .filter(|line| line.contains("HELLO, TORVYN!"))
+        .map(str::to_owned)
+        .collect();
+    let report = json_document(&stdout);
+    let data = &report["data"];
+    let queue = data["scheduling"]["queues"]
+        .as_array()
+        .expect("queue rows")
+        .iter()
+        .find(|q| q["to"] == "sink")
+        .unwrap_or_else(|| panic!("no queue in front of the sink: {data}"));
+    let field = |name: &str| {
+        queue[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no {name} in {queue}"))
+    };
+    (
+        printed,
+        SinkQueue {
+            capacity: field("capacity"),
+            peak: field("peak"),
+            backpressure_events: field("backpressure_events"),
+        },
+    )
+}
+
 /// A resource limit written in the manifest must actually bind the component.
 ///
 /// Both the per-node budget and the manifest-wide default were parsed,

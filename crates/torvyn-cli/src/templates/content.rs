@@ -618,6 +618,8 @@ impl Guest for {{component_type}} {
         let data = element.payload.read_all();
         let text = String::from_utf8_lossy(&data);
         println!("{text}");
+        // Return `BackpressureSignal::Pause` instead to have the runtime hold
+        // back further elements for a while.
         Ok(BackpressureSignal::Ready)
     }
 
@@ -952,6 +954,8 @@ impl Guest for Sink {
         let data = element.payload.read_all();
         let text = String::from_utf8_lossy(&data);
         println!("{text}");
+        // Return `BackpressureSignal::Pause` instead to have the runtime hold
+        // back further elements for a while.
         Ok(BackpressureSignal::Ready)
     }
 

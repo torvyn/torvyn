@@ -1,18 +1,41 @@
-$ torvyn run flow.main
-[torvyn] Running flow 'main'
+$ torvyn run
+▶ Running flow "main"
 
-[slow-sink] seq=0: element-0 (every 100th logged)
-[slow-sink] seq=100: element-100 (every 100th logged)
-[slow-sink] seq=200: element-200 (every 100th logged)
-[slow-sink] seq=300: element-300 (every 100th logged)
-[slow-sink] seq=400: element-400 (every 100th logged)
-[slow-sink] seq=500: element-500 (every 100th logged)
-[slow-sink] seq=600: element-600 (every 100th logged)
-[slow-sink] seq=700: element-700 (every 100th logged)
-[slow-sink] seq=800: element-800 (every 100th logged)
-[slow-sink] seq=900: element-900 (every 100th logged)
+[slow-sink] batch 1 flushed, up to element-99: pausing
+[fast-source] paused after 116 elements
+[fast-source] resumed
+[slow-sink] batch 2 flushed, up to element-199: pausing
+[fast-source] paused after 216 elements
+[fast-source] resumed
+[slow-sink] batch 3 flushed, up to element-299: pausing
+[fast-source] paused after 316 elements
+[fast-source] resumed
+[slow-sink] batch 4 flushed, up to element-399: pausing
+[fast-source] paused after 416 elements
+[fast-source] resumed
+[slow-sink] batch 5 flushed, up to element-499: pausing
+[fast-source] paused after 516 elements
+[fast-source] resumed
+[slow-sink] batch 6 flushed, up to element-599: pausing
+[fast-source] paused after 616 elements
+[fast-source] resumed
+[slow-sink] batch 7 flushed, up to element-699: pausing
+[fast-source] paused after 716 elements
+[fast-source] resumed
+[slow-sink] batch 8 flushed, up to element-799: pausing
+[fast-source] paused after 816 elements
+[fast-source] resumed
+[slow-sink] batch 9 flushed, up to element-899: pausing
+[fast-source] paused after 916 elements
+[fast-source] resumed
+[slow-sink] batch 10 flushed, up to element-999: pausing
 [slow-sink] Stream complete.
-[slow-sink] Processed 1000 elements total.
+[slow-sink] Processed 1000 elements in 10 batches.
 
-[torvyn] Flow 'main' completed. 1000 elements processed.
-[torvyn] Duration: ~10s | Backpressure activations: ~62 | Peak queue depth: 16
+  -- Summary ------------------------------------------------------------
+  Duration:  25.7ms
+  Elements:  1000
+  Delivered:  1000
+  Throughput:  38841 elem/s
+  Errors:  0
+  Flow state:  Completed

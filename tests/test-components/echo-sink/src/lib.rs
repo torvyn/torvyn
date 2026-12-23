@@ -6,13 +6,16 @@
 //!
 //! Configuration (JSON string via `lifecycle.init`):
 //! ```json
-//! { "expect": 100 }
+//! { "expect": 100, "pause_every": 5 }
 //! ```
 //!
 //! - `expect` — how many elements the stream should deliver. When it is
 //!   set, `complete` fails unless exactly that many arrived, so a flow that
 //!   completes proves the runtime called `complete` once, after the last
 //!   element. Absent, `complete` always succeeds.
+//! - `pause_every` — answer every `pause_every`-th push with `pause`
+//!   instead of `ready`, asking the runtime to hold back delivery for a
+//!   while. Absent or 0, every push is answered `ready`.
 
 #[allow(warnings)]
 mod bindings;
@@ -29,6 +32,8 @@ thread_local! {
     static RECEIVED: Cell<u64> = const { Cell::new(0) };
     /// The `expect` setting, if any.
     static EXPECTED: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The `pause_every` setting; 0 never pauses.
+    static PAUSE_EVERY: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Extract an unsigned integer field from a flat JSON object.
@@ -62,6 +67,7 @@ impl lifecycle::Guest for EchoSink {
     fn init(config: String) -> Result<(), ProcessError> {
         RECEIVED.set(0);
         EXPECTED.set(json_u64_field(&config, "expect"));
+        PAUSE_EVERY.set(json_u64_field(&config, "pause_every").unwrap_or(0));
         Ok(())
     }
 
@@ -75,8 +81,14 @@ impl sink::Guest for EchoSink {
         // the test asserts on the meta-level sequence and on the copy
         // ledger.
         let _ = element.payload.read_all();
-        RECEIVED.set(RECEIVED.get() + 1);
-        Ok(BackpressureSignal::Ready)
+        let received = RECEIVED.get() + 1;
+        RECEIVED.set(received);
+        let pause_every = PAUSE_EVERY.get();
+        Ok(if pause_every != 0 && received.is_multiple_of(pause_every) {
+            BackpressureSignal::Pause
+        } else {
+            BackpressureSignal::Ready
+        })
     }
 
     fn complete() -> Result<(), ProcessError> {

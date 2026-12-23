@@ -136,7 +136,7 @@ Exported by data-consuming components.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `push` | `func(element: stream-element) -> result<backpressure-signal, process-error>` | Push an element into the sink. Returns `ready` (accept more) or `pause` (slow down). Input is borrowed — sink must copy payload bytes during this call if it needs to buffer them. |
+| `push` | `func(element: stream-element) -> result<backpressure-signal, process-error>` | Push an element into the sink. Returns `ready` (accepted, send more) or `pause` (accepted, hold back for a while). After `pause` the runtime delivers nothing to this sink for 1 ms, twice as long after each further `pause` in a row up to 1 s, and back to 1 ms after a `ready`. Elements bound for the sink wait in its queue meanwhile, and once that fills, backpressure holds back the stages feeding it. Input is borrowed — sink must copy payload bytes during this call if it needs to buffer them. |
 | `complete` | `func() -> result<_, process-error>` | Signal that no more elements will arrive. Sink should flush any buffered data. Called once, after the sink's last element, when the flow ends without failing: its sources have finished, or it was stopped on request (`torvyn run --timeout`, Ctrl+C). Not called when the flow fails. An error, or not returning within the component invocation timeout, fails the flow and names the sink. Every sink of the flow is completed, even after one fails. |
 
 ### `interface lifecycle`

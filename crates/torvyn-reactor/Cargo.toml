@@ -20,6 +20,9 @@ tracing.workspace = true
 [dev-dependencies]
 torvyn-engine = { workspace = true, features = ["mock"] }
 async-trait = "0.1"
+# `test-util` runs a test on a paused clock, which a timing test needs to be
+# exact rather than tolerant.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

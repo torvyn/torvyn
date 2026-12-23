@@ -151,6 +151,11 @@ impl StreamIndex {
 /// put what it produced. Topology validation rejects such stages, so this is
 /// a guard, not a code path.
 ///
+/// A stage the driver has [paused](Self::pause) is never ready either, until
+/// it is [resumed](Self::resume). The flow driver pauses a sink that answered
+/// a push with `pause`; elements bound for it wait in its input queue, and
+/// once that queue fills, the usual backpressure holds back its producer.
+///
 /// # Fairness
 /// A stage with several ready inputs takes them in rotation, and when more
 /// than one source is ready they are pulled in rotation, so no branch of a
@@ -170,6 +175,8 @@ pub struct DemandDrivenPolicy {
     next_input: Vec<usize>,
     /// The position in `sources` at which the next scan starts.
     next_source: usize,
+    /// For each stage, whether it is paused and so not to be scheduled.
+    paused: Vec<bool>,
 }
 
 impl DemandDrivenPolicy {
@@ -194,7 +201,40 @@ impl DemandDrivenPolicy {
             sources: order.iter().copied().filter(is_source).collect(),
             next_input: vec![0; topology.stages.len()],
             next_source: 0,
+            paused: vec![false; topology.stages.len()],
         }
+    }
+
+    /// Stop scheduling the stage at index `stage` until it is resumed.
+    ///
+    /// Pausing a paused stage changes nothing.
+    ///
+    /// # Panics
+    /// If `stage` is not a stage of the topology the policy was built for.
+    ///
+    /// # WARM PATH — called once per pause.
+    pub fn pause(&mut self, stage: usize) {
+        self.paused[stage] = true;
+    }
+
+    /// Schedule the stage at index `stage` again once it is ready.
+    ///
+    /// Resuming a stage that is not paused changes nothing.
+    ///
+    /// # Panics
+    /// If `stage` is not a stage of the topology the policy was built for.
+    ///
+    /// # WARM PATH — called once per pause.
+    pub fn resume(&mut self, stage: usize) {
+        self.paused[stage] = false;
+    }
+
+    /// Whether the stage at index `stage` is paused.
+    ///
+    /// # Panics
+    /// If `stage` is not a stage of the topology the policy was built for.
+    pub fn is_paused(&self, stage: usize) -> bool {
+        self.paused[stage]
     }
 
     /// Whether a stage feeding `outputs` may emit an element now.
@@ -235,9 +275,10 @@ impl SchedulingPolicy for DemandDrivenPolicy {
     ///
     /// Algorithm:
     /// 1. Walk the non-source stages deepest first, and return the first
-    ///    that has input and, if it emits, room in every output.
+    ///    that is not paused, has input and, if it emits, room in every
+    ///    output.
     /// 2. Otherwise, starting after the source chosen last, return the
-    ///    first source with room in every output.
+    ///    first source that is not paused and has room in every output.
     fn next_ready_stage(
         &mut self,
         topology: &FlowTopology,
@@ -253,6 +294,9 @@ impl SchedulingPolicy for DemandDrivenPolicy {
         // 1. Consumers, deepest first.
         for position in 0..self.consumers.len() {
             let stage_idx = self.consumers[position];
+            if self.paused[stage_idx] {
+                continue;
+            }
             let stage = &topology.stages[stage_idx];
             let emits = stage.role != ComponentRole::Sink;
 
@@ -279,7 +323,9 @@ impl SchedulingPolicy for DemandDrivenPolicy {
         for offset in 0..count {
             let position = (self.next_source + offset) % count;
             let stage_idx = self.sources[position];
-            if Self::outputs_can_accept(&stream_index.outputs[stage_idx], streams) {
+            if !self.paused[stage_idx]
+                && Self::outputs_can_accept(&stream_index.outputs[stage_idx], streams)
+            {
                 self.next_source = (position + 1) % count;
                 return Some(StageExecution {
                     component_id: topology.stages[stage_idx].component_id,
@@ -697,5 +743,103 @@ mod tests {
             })
             .collect();
         assert_eq!(pulled, vec![1, 2, 3, 1, 2, 3]);
+    }
+
+    // --- Paused stages ---
+
+    #[test]
+    fn a_paused_sink_is_passed_over_until_it_is_resumed() {
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2)],
+            connections: vec![connect(0, 1)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        let _ = streams[0].queue.push(element(0));
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+        assert!(!policy.is_paused(1));
+
+        // The sink has input, but is paused: the source, which still has
+        // room, runs instead, so the queue fills behind the paused sink.
+        policy.pause(1);
+        assert!(policy.is_paused(1));
+        let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+        assert_eq!(exec.action, StageAction::PullFromSource);
+
+        // With the queue full the source may not run either.
+        fill(&mut streams[0]);
+        assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+
+        policy.resume(1);
+        assert!(!policy.is_paused(1));
+        let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+        assert_eq!(exec.component_id, ComponentId::new(2));
+        assert!(matches!(exec.action, StageAction::PushToSink { .. }));
+    }
+
+    #[test]
+    fn pausing_one_branch_of_a_fan_out_leaves_the_other_running() {
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2), sink(3)],
+            connections: vec![connect(0, 1), connect(0, 2)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        let _ = streams[0].queue.push(element(0));
+        let _ = streams[1].queue.push(element(0));
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        // Both sinks have input; whichever is paused, the other is chosen.
+        policy.pause(2);
+        let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+        assert_eq!(exec.component_id, ComponentId::new(2));
+
+        policy.resume(2);
+        policy.pause(1);
+        let exec = policy.next_ready_stage(&topo, &streams, &index).unwrap();
+        assert_eq!(exec.component_id, ComponentId::new(3));
+    }
+
+    #[test]
+    fn pausing_and_resuming_twice_is_the_same_as_once() {
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2)],
+            connections: vec![connect(0, 1)],
+        };
+        let mut streams = make_streams_for_linear(&topo);
+        let _ = streams[0].queue.push(element(0));
+        streams[0].demand = 0;
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        policy.pause(1);
+        policy.pause(1);
+        assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+        policy.resume(1);
+        policy.resume(1);
+        assert!(policy.next_ready_stage(&topo, &streams, &index).is_some());
+    }
+
+    #[test]
+    fn a_paused_source_is_not_pulled() {
+        let topo = FlowTopology {
+            stages: vec![source(1), source(2), sink(3)],
+            connections: vec![connect(0, 2), connect(1, 2)],
+        };
+        let streams = make_streams_for_linear(&topo);
+        let index = StreamIndex::build(&topo, &streams);
+        let mut policy = DemandDrivenPolicy::new(&topo);
+
+        policy.pause(0);
+        let pulled: Vec<u64> = (0..3)
+            .map(|_| {
+                policy
+                    .next_ready_stage(&topo, &streams, &index)
+                    .unwrap()
+                    .component_id
+                    .as_u64()
+            })
+            .collect();
+        assert_eq!(pulled, vec![2, 2, 2]);
     }
 }

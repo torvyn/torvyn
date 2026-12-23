@@ -120,7 +120,7 @@ These are the 20 types you will encounter most often when working in the codebas
 | `ResourceState` | `torvyn-types` | State machine for buffer ownership. States: `Pooled`, `Owned`, `Borrowed`, `Transit`, `Dropped`. |
 | `ElementMeta` | `torvyn-types` | Metadata attached to every stream element: sequence number, timestamp, content type. |
 | `ComponentRole` | `torvyn-types` | Enum: `Source`, `Processor`, `Sink`, `Filter`, `Router`. |
-| `BackpressureSignal` | `torvyn-types` | Signal returned by sink components: `Accept`, `Throttle`, `Pause`. |
+| `BackpressureSignal` | `torvyn-types` | Signal returned by sink components from `push`, and delivered to sources by `notify-backpressure`: `Ready`, `Pause`. |
 | `TraceContext` | `torvyn-types` | W3C-compatible trace and span IDs for distributed tracing. |
 | `WasmtimeEngine` | `torvyn-engine` | Concrete implementation of the `WasmEngine` trait wrapping Wasmtime. |
 | `CompiledComponent` | `torvyn-engine` | A compiled Wasm component ready for instantiation. Cached by `ComponentTypeId`. |
@@ -165,11 +165,11 @@ This walkthrough traces a single stream element through a Source → Processor �
 
 **Step 7: Enqueue to sink.** The output element is enqueued into the processor→sink `BoundedQueue`.
 
-**Step 8: Sink invocation.** The host constructs borrows for the sink. The reactor calls `ComponentInvoker::invoke_push()`. The sink reads the buffer and returns a `BackpressureSignal` (`Accept`, `Throttle`, or `Pause`).
+**Step 8: Sink invocation.** The host constructs borrows for the sink. The reactor calls `ComponentInvoker::invoke_push()`. The sink reads the buffer and returns a `BackpressureSignal` (`Ready` or `Pause`).
 
 **Step 9: Cleanup and accounting.** The resource manager releases the buffer back to the pool. The observability layer records spans and updates counters/histograms. Per element, this three-stage pipeline produces exactly 4 payload copies: source writes (1), processor reads (1) + writes (1), sink reads (1). All copies are instrumented.
 
-**Step 10: Backpressure propagation.** If the sink returns `Throttle` or `Pause`, the reactor propagates demand signals upstream. If the source→processor queue reaches its high watermark, the source is paused until the queue drains to the low watermark.
+**Step 10: Backpressure propagation.** If the sink returns `Pause`, the flow driver stops scheduling it for a backoff — 1 ms, doubling with each consecutive `Pause` up to 1 s, reset by `Ready` — and elements queue in front of it meanwhile. When any queue reaches its high watermark (its capacity), the stage feeding it is no longer scheduled, and a source is told `pause` through `notify-backpressure`, until the queue drains to the low watermark.
 
 ## Cold Path Walkthrough: Pipeline Startup
 

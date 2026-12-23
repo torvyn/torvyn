@@ -861,7 +861,7 @@ This means backpressure behavior is visible, configurable, and observable. A slo
 Every stream between two components has a **bounded queue** (pre-allocated ring buffer):
 
 - **Default depth:** 64 elements (`DEFAULT_QUEUE_DEPTH` constant).
-- **Configurable** per-stream or per-flow.
+- **Configurable** per edge, with `queue_depth`. (A per-flow and a runtime-wide `default_queue_depth` are parsed but not yet applied.)
 - Elements in the queue are lightweight references, not full buffer copies.
 
 Total pipeline memory is bounded and deterministic: `total_memory <= sum(queue_capacity_i * max_element_size_i)` for all streams `i`.
@@ -890,7 +890,7 @@ graph TD
 ```
 
 - **High watermark (100%):** Queue reaches capacity -> backpressure activates, producer is paused.
-- **Low watermark (50%, configurable):** Queue drops below the low watermark ratio -> backpressure deactivates, producer resumes.
+- **Low watermark (50%):** Queue drops to the low watermark -> backpressure deactivates, producer resumes.
 
 Without hysteresis, the system would oscillate between backpressured and not-backpressured on every element when the consumer is only slightly slower than the producer.
 
@@ -908,6 +908,8 @@ Each stream is configured with a policy that dictates what happens when the queu
 | `Error` | Return an error to the producer | No | No |
 
 `BlockProducer` is the default because it is the only policy that guarantees no data loss and no unbounded queue growth.
+
+**Not yet applied.** A policy can be written in the manifest — `backpressure_policy` under `[runtime.backpressure]` or on an edge — and is parsed and validated, but the runtime does not act on it yet: every full queue blocks its producer.
 
 > **Source:** [crates/torvyn-types/src/enums.rs](../crates/torvyn-types/src/enums.rs), `BackpressurePolicy`.
 
@@ -932,7 +934,7 @@ In a multi-stage pipeline (A -> B -> C -> D), backpressure propagates naturally 
 graph LR
     A["Source A\n(suspended)"] -->|"queue: FULL"| B["Processor B\n(suspended)"]
     B -->|"queue: FULL"| C["Processor C\n(suspended)"]
-    C -->|"queue: FULL"| D["Sink D\n(slow consumer)"]
+    C -->|"queue: FULL"| D["Sink D\n(paused)"]
 
     style A fill:#ffcdd2,stroke:#c62828
     style B fill:#ffcdd2,stroke:#c62828
@@ -940,12 +942,14 @@ graph LR
     style D fill:#fff3e0,stroke:#ef6c00
 ```
 
-1. D (sink) is slow. Queue C->D fills up.
+1. D (sink) asks to pause, by answering `push` with `pause`. Queue C->D fills up.
 2. C cannot produce because its output queue is full. C's execution is suspended.
 3. Queue B->C fills up. B is suspended.
 4. Queue A->B fills up. A (source) is suspended.
 
 The entire pipeline is backpressured with bounded, deterministic memory usage at every stage.
+
+A sink that is merely slow does not fill its queue: the flow driver runs one stage at a time and runs a consumer whenever it has input, so the stages upstream simply run at the sink's pace. After a `pause` the driver delivers nothing to the sink for 1 ms, doubling with each consecutive `pause` up to 1 s and reset by `ready`, and the queues fill meanwhile.
 
 ---
 

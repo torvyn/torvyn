@@ -35,13 +35,14 @@ pub mod handle;
 pub mod metrics;
 pub mod queue;
 pub mod scheduling;
+mod sink_pause;
 pub mod stream;
 pub mod topology;
 
 // Re-exports for convenient access.
 pub use backpressure::BackpressureState;
 pub use cancellation::{CancellationReason, FlowCancellation};
-pub use config::{FlowConfig, StreamConfig, TimeoutConfig, YieldConfig};
+pub use config::{FlowConfig, SinkPauseConfig, StreamConfig, TimeoutConfig, YieldConfig};
 pub use error::{ErrorPolicy, FlowCreationError, FlowError};
 pub use events::{ReactorEvent, ShutdownResult};
 pub use fairness::FlowPriority;

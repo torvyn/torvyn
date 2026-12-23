@@ -418,8 +418,8 @@ impl SinkGuest for HelloSink {
         s.received += 1;
 
         // Signal that we are ready for the next element.
-        // Returning BackpressureSignal::Pause would tell the runtime
-        // to stop delivering elements until we are ready.
+        // Returning BackpressureSignal::Pause instead would accept this
+        // element but have the runtime hold back the next one for a while.
         Ok(BackpressureSignal::Ready)
     }
 

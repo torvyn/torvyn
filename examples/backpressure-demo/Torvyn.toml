@@ -15,26 +15,29 @@ path = "components/slow-sink"
 [flow.main]
 description = "Fast source -> Slow sink (backpressure active)"
 
-# Override queue depth to a small value so backpressure activates quickly.
-default_queue_depth = 16
-
 [flow.main.nodes.source]
 component = "fast-source"
 interface = "torvyn:streaming/source"
 config = "1000"
 
+# The sink flushes every 100 elements, and asks to pause after each flush.
 [flow.main.nodes.sink]
 component = "slow-sink"
 interface = "torvyn:streaming/sink"
-config = "100000"
+config = "100"
 
+# A small queue, so a pausing sink fills it quickly.
 [[flow.main.edges]]
 from = { node = "source", port = "output" }
 to = { node = "sink", port = "input" }
+queue_depth = 16
 
 # Components run fully sandboxed by default: no filesystem, no network, no
-# stdio. The nodes below print what they process, so each is granted stdout —
-# and nothing else. Grant keys are flow-node names.
+# stdio. The nodes below print what they do, so each is granted stdout — and
+# nothing else. Grant keys are flow-node names.
+[security.grants.source]
+capabilities = ["stdio:stdout"]
+
 [security.grants.sink]
 capabilities = ["stdio:stdout"]
 

@@ -8,7 +8,8 @@ use std::time::Duration;
 use torvyn_types::{
     BackpressurePolicy, TraceContext, DEFAULT_COMPONENT_TIMEOUT_MS,
     DEFAULT_COOPERATIVE_CANCEL_TIMEOUT_MS, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_ELEMENTS_PER_YIELD,
-    DEFAULT_LOW_WATERMARK_RATIO, DEFAULT_QUEUE_DEPTH, MAX_CONSECUTIVE_ELEMENTS_BEFORE_YIELD,
+    DEFAULT_LOW_WATERMARK_RATIO, DEFAULT_QUEUE_DEPTH, DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS,
+    DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS, MAX_CONSECUTIVE_ELEMENTS_BEFORE_YIELD,
 };
 
 use crate::error::ErrorPolicy;
@@ -39,6 +40,8 @@ pub struct FlowConfig {
     pub default_low_watermark_ratio: f64,
     /// Yield configuration for cooperative scheduling.
     pub yield_config: YieldConfig,
+    /// How long a sink that answers `pause` goes without an element.
+    pub sink_pause: SinkPauseConfig,
     /// Error handling policy.
     pub error_policy: ErrorPolicy,
     /// Trace context to inherit for distributed tracing.
@@ -58,6 +61,7 @@ impl FlowConfig {
             default_queue_capacity: DEFAULT_QUEUE_DEPTH,
             default_low_watermark_ratio: DEFAULT_LOW_WATERMARK_RATIO,
             yield_config: YieldConfig::default(),
+            sink_pause: SinkPauseConfig::default(),
             error_policy: ErrorPolicy::default(),
             trace_context: None,
         }
@@ -112,6 +116,43 @@ impl Default for TimeoutConfig {
             cooperative_cancel_timeout: Duration::from_millis(
                 DEFAULT_COOPERATIVE_CANCEL_TIMEOUT_MS,
             ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SinkPauseConfig
+// ---------------------------------------------------------------------------
+
+/// How long a sink that answers a push with `pause` goes without an element.
+///
+/// `pause` means the sink accepted the element but wants no more for now.
+/// The contract gives a sink no way to say when it is ready again, other than
+/// answering `ready` to a later push, so the runtime withholds elements from
+/// it for a while and then offers the next one. The first wait is
+/// `initial_backoff`; each consecutive `pause` doubles it, up to
+/// `max_backoff`; a `ready` answer resets it.
+///
+/// While a sink waits, its input queue fills, and once the queue is full the
+/// stage feeding it stops — the backpressure the queue's watermarks describe.
+///
+/// # Invariants
+/// A `max_backoff` shorter than `initial_backoff` is treated as equal to it,
+/// and a wait longer than an hour as an hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinkPauseConfig {
+    /// The wait after a `pause` that follows a `ready`, or the sink's first.
+    pub initial_backoff: Duration,
+    /// The longest wait, however many consecutive pauses precede it.
+    pub max_backoff: Duration,
+}
+
+impl Default for SinkPauseConfig {
+    /// # COLD PATH — called during flow configuration.
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(DEFAULT_SINK_PAUSE_INITIAL_BACKOFF_MS),
+            max_backoff: Duration::from_millis(DEFAULT_SINK_PAUSE_MAX_BACKOFF_MS),
         }
     }
 }
@@ -184,6 +225,21 @@ mod tests {
         assert_eq!(cfg.drain_timeout, Duration::from_secs(5));
         assert_eq!(cfg.cooperative_cancel_timeout, Duration::from_secs(1));
         assert!(cfg.flow_deadline.is_none());
+    }
+
+    #[test]
+    fn test_sink_pause_config_defaults() {
+        let cfg = SinkPauseConfig::default();
+        assert_eq!(cfg.initial_backoff, Duration::from_millis(1));
+        assert_eq!(cfg.max_backoff, Duration::from_secs(1));
+        assert_eq!(
+            FlowConfig::default_with_topology(FlowTopology {
+                stages: vec![],
+                connections: vec![],
+            })
+            .sink_pause,
+            cfg
+        );
     }
 
     #[test]

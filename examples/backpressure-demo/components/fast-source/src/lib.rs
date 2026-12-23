@@ -1,5 +1,6 @@
 //! Fast source -- produces elements as quickly as possible.
-//! Emits 1,000 numbered elements, respecting backpressure signals.
+//! Emits 1,000 numbered elements, and reports the backpressure signals the
+//! runtime sends it.
 
 wit_bindgen::generate!({
     world: "data-source",
@@ -14,7 +15,6 @@ use torvyn::streaming::types::*;
 struct FastSource {
     total: u64,
     produced: u64,
-    paused: bool,
 }
 
 static mut STATE: Option<FastSource> = None;
@@ -27,7 +27,7 @@ impl LifecycleGuest for FastSource {
     fn init(config: String) -> Result<(), ProcessError> {
         let total = config.trim().parse::<u64>().unwrap_or(1000);
         // SAFETY: Single-threaded Wasm component, no reentrancy.
-        unsafe { STATE = Some(FastSource { total, produced: 0, paused: false }); }
+        unsafe { STATE = Some(FastSource { total, produced: 0 }); }
         Ok(())
     }
     fn teardown() {
@@ -40,12 +40,9 @@ impl SourceGuest for FastSource {
     fn pull() -> Result<Option<OutputElement>, ProcessError> {
         let s = state();
 
-        // Respect backpressure: if paused, return no element.
-        // The runtime will poll again after backpressure clears.
-        if s.paused {
-            return Ok(None);
-        }
-
+        // The runtime does not call `pull` while this source is paused, so
+        // there is nothing to check here. Returning `None` would not mean
+        // "nothing yet": it ends the stream.
         if s.produced >= s.total {
             return Ok(None);
         }
@@ -73,12 +70,13 @@ impl SourceGuest for FastSource {
         let s = state();
         match signal {
             BackpressureSignal::Pause => {
-                s.paused = true;
-                // In a real source, you would also stop reading from
-                // the external data source (network, file, etc.).
+                // A real source holding an external subscription (a socket,
+                // a broker consumer) would stop reading from it here.
+                println!("[fast-source] paused after {} elements", s.produced);
             }
             BackpressureSignal::Ready => {
-                s.paused = false;
+                // ...and start reading again here.
+                println!("[fast-source] resumed");
             }
         }
     }

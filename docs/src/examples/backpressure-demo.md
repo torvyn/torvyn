@@ -2,23 +2,38 @@
 
 ## What It Demonstrates
 
-A fast source producing 1,000 elements/sec connected to a deliberately slow sink processing 100 elements/sec. Demonstrates Torvyn's built-in backpressure mechanism: queue depth monitoring, watermark-based flow control, and the `BackpressureSignal` enum.
+A fast source producing 1,000 elements, connected to a sink that writes in batches and asks the runtime to pause while each batch is flushed. Demonstrates Torvyn's built-in backpressure: a sink's `pause` signal, bounded queues with high and low watermarks, and the signals a source receives.
 
 ## Concepts Covered
 
-- Backpressure activation and deactivation
-- Queue depth and watermark behavior (high watermark = queue capacity, low watermark = 50% per `DEFAULT_LOW_WATERMARK_RATIO`)
-- Default queue depth of 64 elements (per `DEFAULT_QUEUE_DEPTH`)
-- `BackpressureSignal::Pause` and `BackpressureSignal::Ready`
-- Observing backpressure via `torvyn trace`
+- A sink answering `push` with `BackpressureSignal::Pause` ([When a Sink Asks to Pause](../concepts/backpressure.md#when-a-sink-asks-to-pause))
+- The queue in front of a paused sink filling to its capacity, set with the edge's `queue_depth`
+- Backpressure activating when a queue is full, and releasing at the low watermark — half the capacity
+- A source receiving `BackpressureSignal::Pause` and `BackpressureSignal::Ready` through `notify-backpressure`
+- Observing backpressure with `torvyn bench` and `torvyn trace`
+
+## How It Works
+
+The sink accepts elements into a batch of 100. When a batch is full it flushes it and answers that `push` with `pause` rather than `ready`. The element is accepted either way; `pause` asks the runtime to hold back the next one.
+
+1. **The sink pauses.** The runtime delivers nothing to it for a short backoff: 1 ms after a `ready`, doubling with each consecutive `pause`.
+2. **The queue fills.** The source keeps being pulled, and its elements wait in the queue in front of the sink: 16 of them, the queue's capacity.
+3. **Backpressure activates.** With the queue full, the runtime stops pulling the source and tells it `pause`. The source has produced 116 elements by then: 100 delivered and 16 queued.
+4. **The sink resumes.** When the backoff ends, the sink is offered the queued elements again.
+5. **Backpressure releases.** Once the queue drains to 8 elements, the runtime tells the source `ready` and pulls it again.
+
+The cycle repeats for every batch. Nothing is dropped, and the queue never holds more than 16 elements.
 
 ## Source Component: `fast-source`
+
+A source that generates its data inside `pull` needs to do nothing with the signal: the runtime does not call `pull` while the source is paused. The signal exists for a source holding an external subscription, which should stop reading from it on `pause` and start again on `ready`. This source only prints what it receives.
 
 **`components/fast-source/src/lib.rs`**
 
 ```rust
-//! Fast source — produces elements as quickly as possible.
-//! Emits 1,000 numbered elements, respecting backpressure signals.
+//! Fast source -- produces elements as quickly as possible.
+//! Emits 1,000 numbered elements, and reports the backpressure signals the
+//! runtime sends it.
 
 wit_bindgen::generate!({
     world: "data-source",
@@ -33,33 +48,34 @@ use torvyn::streaming::types::*;
 struct FastSource {
     total: u64,
     produced: u64,
-    paused: bool,
 }
 
 static mut STATE: Option<FastSource> = None;
 fn state() -> &'static mut FastSource {
+    // SAFETY: Single-threaded Wasm component, no reentrancy.
     unsafe { STATE.as_mut().expect("not initialized") }
 }
 
 impl LifecycleGuest for FastSource {
     fn init(config: String) -> Result<(), ProcessError> {
         let total = config.trim().parse::<u64>().unwrap_or(1000);
-        unsafe { STATE = Some(FastSource { total, produced: 0, paused: false }); }
+        // SAFETY: Single-threaded Wasm component, no reentrancy.
+        unsafe { STATE = Some(FastSource { total, produced: 0 }); }
         Ok(())
     }
-    fn teardown() { unsafe { STATE = None; } }
+    fn teardown() {
+        // SAFETY: Single-threaded Wasm component, no reentrancy.
+        unsafe { STATE = None; }
+    }
 }
 
 impl SourceGuest for FastSource {
     fn pull() -> Result<Option<OutputElement>, ProcessError> {
         let s = state();
 
-        // Respect backpressure: if paused, return no element.
-        // The runtime will poll again after backpressure clears.
-        if s.paused {
-            return Ok(None);
-        }
-
+        // The runtime does not call `pull` while this source is paused, so
+        // there is nothing to check here. Returning `None` would not mean
+        // "nothing yet": it ends the stream.
         if s.produced >= s.total {
             return Ok(None);
         }
@@ -87,12 +103,13 @@ impl SourceGuest for FastSource {
         let s = state();
         match signal {
             BackpressureSignal::Pause => {
-                s.paused = true;
-                // In a real source, you would also stop reading from
-                // the external data source (network, file, etc.).
+                // A real source holding an external subscription (a socket,
+                // a broker consumer) would stop reading from it here.
+                println!("[fast-source] paused after {} elements", s.produced);
             }
             BackpressureSignal::Ready => {
-                s.paused = false;
+                // ...and start reading again here.
+                println!("[fast-source] resumed");
             }
         }
     }
@@ -106,9 +123,12 @@ export!(FastSource);
 **`components/slow-sink/src/lib.rs`**
 
 ```rust
-//! Slow sink — simulates a slow consumer by introducing a delay
-//! per element via busy-waiting (since WASI sleep is not available
-//! in all environments).
+//! Slow sink -- a sink that writes in batches and cannot take elements while
+//! a batch is being flushed.
+//!
+//! After each full batch it answers `push` with `pause` instead of `ready`.
+//! The runtime then holds back delivery to it for a while: the queue in front
+//! of the sink fills, backpressure engages, and the source is told to pause.
 
 wit_bindgen::generate!({
     world: "data-sink",
@@ -121,25 +141,37 @@ use torvyn::streaming::types::*;
 
 struct SlowSink {
     received: u64,
-    delay_iterations: u64,
+    batch_size: u64,
+    batches: u64,
 }
 
 static mut STATE: Option<SlowSink> = None;
 fn state() -> &'static mut SlowSink {
+    // SAFETY: Single-threaded Wasm component, no reentrancy.
     unsafe { STATE.as_mut().expect("not initialized") }
 }
 
 impl LifecycleGuest for SlowSink {
     fn init(config: String) -> Result<(), ProcessError> {
-        // delay_iterations controls how slow the sink is.
-        // Higher = slower. Calibrate for your hardware.
-        let delay = config.trim().parse::<u64>().unwrap_or(100_000);
-        unsafe { STATE = Some(SlowSink { received: 0, delay_iterations: delay }); }
+        // The configuration is the number of elements in a batch.
+        let batch_size = config.trim().parse::<u64>().unwrap_or(100).max(1);
+        // SAFETY: Single-threaded Wasm component, no reentrancy.
+        unsafe {
+            STATE = Some(SlowSink {
+                received: 0,
+                batch_size,
+                batches: 0,
+            });
+        }
         Ok(())
     }
     fn teardown() {
         let s = state();
-        println!("[slow-sink] Processed {} elements total.", s.received);
+        println!(
+            "[slow-sink] Processed {} elements in {} batches.",
+            s.received, s.batches
+        );
+        // SAFETY: Single-threaded Wasm component, no reentrancy.
         unsafe { STATE = None; }
     }
 }
@@ -147,28 +179,36 @@ impl LifecycleGuest for SlowSink {
 impl SinkGuest for SlowSink {
     fn push(element: StreamElement) -> Result<BackpressureSignal, ProcessError> {
         let s = state();
-
-        // Simulate slow processing with a busy loop.
-        // In a real sink, this delay would come from I/O (database writes,
-        // network calls, disk writes, etc.).
-        let mut acc: u64 = 0;
-        for i in 0..s.delay_iterations {
-            acc = acc.wrapping_add(i);
-        }
-        // Prevent the optimizer from removing the loop.
-        if acc == u64::MAX { println!("{acc}"); }
-
         let bytes = element.payload.read_all();
-        let text = String::from_utf8_lossy(&bytes);
-        if s.received % 100 == 0 {
-            println!("[slow-sink] seq={}: {} (every 100th logged)", element.meta.sequence, text);
+        s.received += 1;
+
+        if !s.received.is_multiple_of(s.batch_size) {
+            return Ok(BackpressureSignal::Ready);
         }
 
-        s.received += 1;
-        Ok(BackpressureSignal::Ready)
+        // The batch is full. A real sink would start writing it to its
+        // destination here (a database, a file, a network peer) and answer
+        // `pause` while the write is in flight. The element is accepted
+        // either way: `pause` only asks the runtime to hold back the next.
+        s.batches += 1;
+        println!(
+            "[slow-sink] batch {} flushed, up to {}: pausing",
+            s.batches,
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(BackpressureSignal::Pause)
     }
 
     fn complete() -> Result<(), ProcessError> {
+        let s = state();
+        let pending = s.received % s.batch_size;
+        if pending > 0 {
+            s.batches += 1;
+            println!(
+                "[slow-sink] batch {} flushed: the last {} elements",
+                s.batches, pending
+            );
+        }
         println!("[slow-sink] Stream complete.");
         Ok(())
     }
@@ -197,80 +237,114 @@ name = "slow-sink"
 path = "components/slow-sink"
 
 [flow.main]
-description = "Fast source → Slow sink (backpressure active)"
-
-# Override queue depth to a small value so backpressure activates quickly.
-default_queue_depth = 16
+description = "Fast source -> Slow sink (backpressure active)"
 
 [flow.main.nodes.source]
 component = "fast-source"
 interface = "torvyn:streaming/source"
 config = "1000"
 
+# The sink flushes every 100 elements, and asks to pause after each flush.
 [flow.main.nodes.sink]
 component = "slow-sink"
 interface = "torvyn:streaming/sink"
-config = "100000"
+config = "100"
 
+# A small queue, so a pausing sink fills it quickly.
 [[flow.main.edges]]
 from = { node = "source", port = "output" }
 to = { node = "sink", port = "input" }
+queue_depth = 16
+
+# Components run fully sandboxed by default: no filesystem, no network, no
+# stdio. The nodes below print what they do, so each is granted stdout — and
+# nothing else. Grant keys are flow-node names.
+[security.grants.source]
+capabilities = ["stdio:stdout"]
+
+[security.grants.sink]
+capabilities = ["stdio:stdout"]
 ```
-
-## How to Observe Backpressure
-
-Run with tracing to see backpressure events in real time:
-
-```bash
-$ torvyn trace flow.main
-```
-
-The trace output will include entries like:
-
-```
-[trace] flow=main stream=source→sink queue_depth=16/16 backpressure=ACTIVATED
-[trace] flow=main stream=source→sink source notified: PAUSE
-[trace] flow=main stream=source→sink queue_depth=8/16  backpressure=DEACTIVATED (low watermark)
-[trace] flow=main stream=source→sink source notified: READY
-```
-
-The default behavior: when the queue between source and sink fills to capacity (16 in this configuration), the runtime activates backpressure and sends `BackpressureSignal::Pause` to the source. When the queue drains to the low watermark (50% of capacity = 8 elements, per `DEFAULT_LOW_WATERMARK_RATIO`), the runtime deactivates backpressure and sends `BackpressureSignal::Ready`.
 
 ## Expected Output
 
-```
-$ torvyn run flow.main
-[torvyn] Running flow 'main'
+Durations and throughput depend on the machine.
 
-[slow-sink] seq=0: element-0 (every 100th logged)
-[slow-sink] seq=100: element-100 (every 100th logged)
-[slow-sink] seq=200: element-200 (every 100th logged)
-...
-[slow-sink] seq=900: element-900 (every 100th logged)
+```
+$ torvyn run
+▶ Running flow "main"
+
+[slow-sink] batch 1 flushed, up to element-99: pausing
+[fast-source] paused after 116 elements
+[fast-source] resumed
+[slow-sink] batch 2 flushed, up to element-199: pausing
+[fast-source] paused after 216 elements
+[fast-source] resumed
+[slow-sink] batch 3 flushed, up to element-299: pausing
+[fast-source] paused after 316 elements
+[fast-source] resumed
+[slow-sink] batch 4 flushed, up to element-399: pausing
+[fast-source] paused after 416 elements
+[fast-source] resumed
+[slow-sink] batch 5 flushed, up to element-499: pausing
+[fast-source] paused after 516 elements
+[fast-source] resumed
+[slow-sink] batch 6 flushed, up to element-599: pausing
+[fast-source] paused after 616 elements
+[fast-source] resumed
+[slow-sink] batch 7 flushed, up to element-699: pausing
+[fast-source] paused after 716 elements
+[fast-source] resumed
+[slow-sink] batch 8 flushed, up to element-799: pausing
+[fast-source] paused after 816 elements
+[fast-source] resumed
+[slow-sink] batch 9 flushed, up to element-899: pausing
+[fast-source] paused after 916 elements
+[fast-source] resumed
+[slow-sink] batch 10 flushed, up to element-999: pausing
 [slow-sink] Stream complete.
-[slow-sink] Processed 1000 elements total.
+[slow-sink] Processed 1000 elements in 10 batches.
 
-[torvyn] Flow 'main' completed. 1000 elements processed.
-[torvyn] Duration: ~10s | Backpressure activations: ~62 | Peak queue depth: 16
+  -- Summary ------------------------------------------------------------
+  Duration:  25.7ms
+  Elements:  1000
+  Delivered:  1000
+  Throughput:  38841 elem/s
+  Errors:  0
+  Flow state:  Completed
 ```
 
-## Performance Characteristics (Design Targets)
+The last batch's pause causes no backpressure: the source has nothing left to send.
 
-| Metric | Target |
-|--------|--------|
-| Queue depth (configured) | 16 elements |
-| Low watermark | 8 elements (50% of 16) |
-| Backpressure overhead | < 500 ns per signal |
-| No unbounded queue growth | Queue never exceeds configured depth |
+## How to Observe Backpressure
+
+`torvyn bench` reports the backpressure events and how full each queue got:
+
+```
+  -- Scheduling ------------------------------------------------------------
+  Backpressure events:  9
+
+  -- Queue Peaks (whole run) ---------------------------------------------------
+  source → sink:  16 / 16
+```
+
+`torvyn trace --show-backpressure` adds each stream's backpressure to the trace summary:
+
+```
+  Backpressure:  9 events
+  Stream 0:  9 backpressure event(s), peak queue depth 16, 21811.0µs stalled
+```
+
+For comparison, change the sink's `pause` to `ready` and rebuild: the queue then never holds more than one element, and there are no backpressure events. The runtime runs a sink as soon as it has input, so a sink slows its source down by taking time over each element, but its queue fills only when it asks to pause.
 
 ## Commentary
 
-Backpressure is not optional in Torvyn — it is fundamental to the reactive streaming model (per the vision document, Section 5.3). Without backpressure, a fast producer paired with a slow consumer would cause unbounded memory growth. Torvyn's reactor enforces queue bounds and propagates demand signals automatically.
+Backpressure is not optional in Torvyn. Every queue between two stages is bounded, and the runtime stops scheduling a stage whose output queue is full, so a fast producer cannot grow memory without limit. A sink takes part through the answer it gives each `push`: `pause` tells the runtime it needs a moment, and the queues absorb the difference until the backpressure reaches the source.
 
-The `notify-backpressure` callback on the source interface gives components the opportunity to respond to flow control signals. A well-behaved source pauses its external data intake when it receives `Pause` and resumes when it receives `Ready`. The runtime handles the mechanics; the component decides the policy.
+The `notify-backpressure` callback on the source interface gives a source the opportunity to respond to flow control. The runtime handles the mechanics; the component decides the policy.
 
 ## Learn More
 
-- [Architecture Guide: Backpressure Model](docs/architecture.md#backpressure) — Queue depths, watermarks, and policies
-- [Architecture Guide: Reactor](docs/architecture.md#reactor) — How the scheduler manages flow control
-- [CLI Reference: `torvyn trace`](docs/cli.md#torvyn-trace) — Tracing backpressure events
+- [Backpressure](../concepts/backpressure.md) — Queues, watermarks, and a sink's `pause`
+- [CLI Reference: `torvyn trace`](../reference/cli.md#torvyn-trace) — Tracing a flow
+- [CLI Reference: `torvyn bench`](../reference/cli.md#torvyn-bench) — Benchmarking a flow
