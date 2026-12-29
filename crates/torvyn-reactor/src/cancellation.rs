@@ -48,6 +48,27 @@ pub enum CancellationReason {
     },
     /// The source signaled completion (graceful).
     SourceComplete,
+    /// The flow was told to stop, and could not deliver everything it had in
+    /// flight within its drain timeout. What was left was discarded.
+    ///
+    /// Its sinks were completed all the same, so what they did receive was
+    /// flushed.
+    DrainTimeout {
+        /// How long the flow had to deliver what was in flight.
+        timeout: Duration,
+        /// How many queued elements were discarded. An element queued on two
+        /// branches counts on each.
+        discarded: usize,
+    },
+    /// The reactor was shutting down, and the flow had not stopped by the time
+    /// it allowed, so its task was aborted.
+    ///
+    /// What the flow had in flight was dropped where it was: its sinks were
+    /// not all completed, nor its components all torn down.
+    ShutdownTimeout {
+        /// How long the flow was given to stop.
+        timeout: Duration,
+    },
 }
 
 impl std::fmt::Display for CancellationReason {
@@ -64,6 +85,19 @@ impl std::fmt::Display for CancellationReason {
                 write!(f, "resource exhaustion: {detail}")
             }
             CancellationReason::SourceComplete => write!(f, "source completed"),
+            CancellationReason::DrainTimeout { timeout, discarded } => {
+                write!(
+                    f,
+                    "{discarded} element(s) in flight could not be delivered within \
+                     {timeout:?} of it being told to stop, and were discarded"
+                )
+            }
+            CancellationReason::ShutdownTimeout { timeout } => {
+                write!(
+                    f,
+                    "it had not stopped {timeout:?} after shutdown began, and was aborted"
+                )
+            }
         }
     }
 }
@@ -288,6 +322,23 @@ mod tests {
         )
         .contains("timeout"));
         assert!(format!("{}", CancellationReason::SourceComplete).contains("source"));
+        let aborted = CancellationReason::ShutdownTimeout {
+            timeout: Duration::from_secs(30),
+        }
+        .to_string();
+        assert!(
+            aborted.contains("30s") && aborted.contains("aborted"),
+            "{aborted}"
+        );
+        let undelivered = CancellationReason::DrainTimeout {
+            timeout: Duration::from_secs(5),
+            discarded: 12,
+        }
+        .to_string();
+        assert!(
+            undelivered.contains("12 element(s)") && undelivered.contains("5s"),
+            "{undelivered}"
+        );
     }
 
     #[tokio::test]
@@ -323,6 +374,15 @@ mod tests {
         assert!(sink_failure().is_failure());
         assert!(CancellationReason::ResourceExhaustion {
             detail: "fuel".into()
+        }
+        .is_failure());
+        assert!(CancellationReason::ShutdownTimeout {
+            timeout: Duration::from_secs(30)
+        }
+        .is_failure());
+        assert!(CancellationReason::DrainTimeout {
+            timeout: Duration::from_secs(5),
+            discarded: 1,
         }
         .is_failure());
     }

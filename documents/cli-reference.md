@@ -461,7 +461,7 @@ Instantiates the Torvyn host runtime, loads components, and runs the pipeline. D
 | `--input` | string | &mdash; | Override source input (file path, stdin, or generator). |
 | `--output` | string | &mdash; | Override sink output (file path, stdout). |
 | `--limit` | integer | &mdash; | Process at most N elements then exit. |
-| `--timeout` | duration | &mdash; | Maximum execution time (e.g., `30s`, `5m`). See [Duration Format](#duration-format). |
+| `--timeout` | duration | &mdash; | Stop the flow after this long (e.g., `30s`, `5m`). See [Duration Format](#duration-format). |
 | `--config` | `KEY=VALUE` | &mdash; | Override component configuration values. Repeatable. |
 | `--log-level` | string | `info` | Log verbosity. |
 
@@ -485,13 +485,21 @@ Duration strings accept the following suffixes:
 The pipeline terminates when **any** of the following occurs:
 
 1. The flow reaches natural completion (source exhausted).
-2. The `--limit` element count is reached.
-3. The `--timeout` duration expires.
-4. The user sends `Ctrl+C` (SIGINT).
+2. The `--timeout` duration expires.
+3. The user sends `Ctrl+C` (SIGINT).
+4. A service manager or container runtime sends SIGTERM.
 
-In all cases, `host.shutdown()` is called for graceful teardown.
+In the last three cases the flow is stopped, which drains it: elements in flight are delivered, each sink's `complete` is called so that it flushes, and each component is torn down. How the flow ended is reported once that is over, so a sink that could not flush fails the run. A signal that arrives while the flow is already stopping gives up on it at once.
 
-<sup>Source: [commands/run.rs:157&#8211;179](../crates/torvyn-cli/src/commands/run.rs#L157-L179)</sup>
+| How the run ended | Flow state | Exit code |
+|-------------------|------------|-----------|
+| The flow completed | `Completed` | 0 |
+| Stopped by `--timeout` or SIGTERM, and drained | `Cancelled` | 0 |
+| Stopped by `Ctrl+C`, and drained | `Cancelled` | 130 |
+| Failed, while running or while being stopped | `Failed` | 1 |
+| A signal cut the stop short | &mdash; | 130 (SIGINT), 143 (SIGTERM) |
+
+<sup>Source: [commands/run.rs](../crates/torvyn-cli/src/commands/run.rs)</sup>
 
 #### Examples
 
@@ -533,7 +541,7 @@ Hello, Torvyn! (5)
   Flow state:  Completed
 ```
 
-`Elements` counts what the sources produced, each element once however many stages it passes through; `Delivered` counts what the sinks consumed, one per element per sink. `Duration` is the flow's own, as the runtime measured it — or, for a run stopped early by `--timeout` or Ctrl+C, the time until it was stopped.
+`Elements` counts what the sources produced, each element once however many stages it passes through; `Delivered` counts what the sinks consumed, one per element per sink. `Duration` is the flow's own, as the runtime measured it — or, for a run stopped early, the time until it was told to stop. Such a run's summary also says what stopped it (`Stopped by`; `stopped_by` in JSON).
 
 **JSON** (the same flow, run again):
 
@@ -1569,8 +1577,10 @@ The `warnings` field is omitted when empty.
 | **1** | Command failed | Validation error, runtime error, contract error, packaging error, security error. |
 | **2** | Usage error | Missing manifest, invalid config file, filesystem errors. |
 | **3** | Environment error | Missing tools, wrong versions, async runtime initialization failure. |
+| **130** | Interrupted | `Ctrl+C` (SIGINT). `torvyn run` drains its flow first; see [Shutdown Behavior](#shutdown-behavior). |
+| **143** | Terminated | SIGTERM, while `torvyn run` was already stopping its flow. |
 
-<sup>Source: [main.rs:20&#8211;24](../crates/torvyn-cli/src/main.rs#L20-L24), [errors/mod.rs:106&#8211;119](../crates/torvyn-cli/src/errors/mod.rs#L106-L119)</sup>
+<sup>Source: [main.rs](../crates/torvyn-cli/src/main.rs), [errors/mod.rs](../crates/torvyn-cli/src/errors/mod.rs)</sup>
 
 ### Error Categories
 
@@ -1588,6 +1598,7 @@ Each error belongs to a category, which maps to an exit code and determines the 
 | `io` | 2 | `path` | File read/write error, directory creation failure. |
 | `internal` | 1 | &mdash; | Bug in Torvyn. Suggests filing an issue. |
 | `not_implemented` | 1 | &mdash; | Command not yet available (Part B). |
+| `interrupted` | 130, 143 | `signal` | A signal arrived while `torvyn run` was stopping its flow, before it had drained. |
 
 <sup>Source: [errors/mod.rs:26&#8211;98](../crates/torvyn-cli/src/errors/mod.rs#L26-L98)</sup>
 

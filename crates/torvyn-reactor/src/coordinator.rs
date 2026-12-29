@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tracing::{debug, error, info};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinError, JoinHandle};
+use tracing::{debug, error, info, warn};
 
 use torvyn_types::{ComponentId, EventSink, FlowId, FlowState, ProcessError, StreamId};
 
@@ -25,10 +25,13 @@ use crate::flow_driver::{FlowDriver, FlowDriverHandle, FlowOutcome};
 use crate::metrics::FlowCompletionStats;
 use crate::stream::StreamState;
 
+/// What a flow driver's task returns when the flow is over.
+type DriverReturn = (FlowId, FlowState, FlowCompletionStats);
+
 /// Internal state for a managed flow.
 struct FlowEntry {
     handle: FlowDriverHandle,
-    join_handle: JoinHandle<(FlowId, FlowState, FlowCompletionStats)>,
+    join_handle: JoinHandle<DriverReturn>,
     /// Component identities of this flow's stages, captured from the topology
     /// at spawn time. Used to reclaim each component's host-managed resources
     /// when the flow reaches a terminal state.
@@ -83,6 +86,13 @@ pub struct ReactorCoordinator<I: ComponentInvoker, E: EventSink> {
 /// Flow ids increase monotonically, so evicting the lowest key evicts the
 /// oldest flow.
 const MAX_RETAINED_OUTCOMES: usize = 64;
+
+/// How long shutdown waits for a flow it has aborted to be gone.
+///
+/// An aborted task ends the next time it yields. A component running Wasm
+/// yields as it consumes fuel, so that is prompt; a task blocked in a host
+/// call may not yield at all, and shutdown does not wait for it.
+const ABORT_GRACE: Duration = Duration::from_millis(100);
 
 impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoordinator<I, E> {
     /// Create a new coordinator.
@@ -155,7 +165,7 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
             }
             ReactorCommand::QueryFlowState(flow_id, reply) => {
                 let result = match self.flows.get(&flow_id) {
-                    Some(entry) => Ok(entry.handle.state),
+                    Some(entry) => Ok(entry.handle.state()),
                     None => Err(FlowError::Internal(format!("flow {flow_id} not found"))),
                 };
                 let _ = reply.send(result);
@@ -166,7 +176,7 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                 // tell "still running" from "never existed".
                 let outcome = match self.flows.get(&flow_id) {
                     Some(entry) => Some(FlowOutcome {
-                        state: entry.handle.state,
+                        state: entry.handle.state(),
                         reason: entry.handle.cancellation.reason().cloned(),
                         // Known only once the driver has returned its stats.
                         duration: None,
@@ -179,7 +189,7 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                 let list: Vec<_> = self
                     .flows
                     .iter()
-                    .map(|(id, entry)| (*id, entry.handle.state))
+                    .map(|(id, entry)| (*id, entry.handle.state()))
                     .collect();
                 let _ = reply.send(list);
             }
@@ -314,39 +324,25 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
             })
             .collect();
 
-        // 5. Cancellation token. The handle keeps a clone; the driver
-        //    receives the original which it threads into its select! loop.
-        let cancellation = FlowCancellation::new();
-        let handle_cancellation = cancellation.clone();
-
-        let handle = FlowDriverHandle {
+        // 5. Build the driver, which consumes config, instances, and streams.
+        //    `Arc<I>: ComponentInvoker` via the blanket impl in
+        //    torvyn-engine; it and the event sink clone keep the host's
+        //    shared subsystems alive.
+        let driver = FlowDriver::new(
             flow_id,
-            cancellation: handle_cancellation,
-            state: FlowState::Instantiated,
-        };
+            config,
+            instances,
+            streams,
+            Arc::clone(&self.invoker),
+            (*self.event_sink).clone(),
+            FlowCancellation::new(),
+            self.event_tx.clone(),
+        );
 
-        // 6. Clone the shared subsystems for the driver.
-        // `Arc<I>: ComponentInvoker` via the blanket impl in torvyn-engine.
-        let invoker_for_driver: Arc<I> = Arc::clone(&self.invoker);
-        let event_sink_for_driver: E = (*self.event_sink).clone();
-        let event_tx_for_driver = self.event_tx.clone();
-
-        // 7. Spawn the flow driver task. The driver consumes config,
-        //    instances, streams, and cancellation; `Arc<I>` and the event
-        //    sink clone keep the host's shared subsystems alive.
-        let join_handle = tokio::spawn(async move {
-            let driver = FlowDriver::new(
-                flow_id,
-                config,
-                instances,
-                streams,
-                invoker_for_driver,
-                event_sink_for_driver,
-                cancellation,
-                event_tx_for_driver,
-            );
-            driver.run().await
-        });
+        // 6. Spawn it, keeping a handle through which to stop the flow and
+        //    see what state it is in.
+        let handle = driver.handle();
+        let join_handle = tokio::spawn(driver.run());
 
         self.flows.insert(
             flow_id,
@@ -426,7 +422,7 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
         let handle = FlowDriverHandle {
             flow_id,
             cancellation: cancellation.clone(),
-            state: FlowState::Instantiated,
+            state: watch::Sender::new(FlowState::Instantiated).subscribe(),
         };
 
         // NOTE: Spawning the flow driver requires instances to be populated.
@@ -492,12 +488,12 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
 
     /// Reap completed flow driver tasks.
     async fn reap_completed_flows(&mut self) {
-        let mut completed_ids = Vec::new();
-        for (flow_id, entry) in &self.flows {
-            if entry.join_handle.is_finished() {
-                completed_ids.push(*flow_id);
-            }
-        }
+        let completed_ids: Vec<FlowId> = self
+            .flows
+            .iter()
+            .filter(|(_, entry)| entry.join_handle.is_finished())
+            .map(|(flow_id, _)| *flow_id)
+            .collect();
         for flow_id in completed_ids {
             if let Some(entry) = self.flows.remove(&flow_id) {
                 let FlowEntry {
@@ -505,59 +501,77 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                     join_handle,
                     component_ids,
                 } = entry;
-                // Record how the flow ended before the entry goes. The
-                // cancellation token is shared with the driver, so its reason
-                // is the one the driver set.
-                let reason = handle.cancellation.reason().cloned();
-                match join_handle.await {
-                    Ok((_, state, stats)) => {
-                        debug!(flow_id = %flow_id, state = %state, "flow reaped");
-                        self.retain_outcome(
-                            flow_id,
-                            FlowOutcome {
-                                state,
-                                reason,
-                                duration: Some(stats.total_duration),
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        error!(flow_id = %flow_id, error = %e, "flow task panicked");
-                        // A panicked driver never reached its own terminal
-                        // state, and reporting the flow as merely "not found"
-                        // would hide the panic from whoever is waiting on it.
-                        self.retain_outcome(
-                            flow_id,
-                            FlowOutcome {
-                                state: FlowState::Failed,
-                                reason: Some(CancellationReason::DownstreamError {
-                                    component: ComponentId::new(0),
-                                    error: ProcessError::Internal(format!(
-                                        "the flow driver task panicked: {e}"
-                                    )),
-                                }),
-                                duration: None,
-                            },
-                        );
-                    }
-                }
-                // The driver task has fully terminated (and already emitted its
-                // `FlowCompleted` event with stats), so any buffers the flow's
-                // components still held are now orphaned in the resource
-                // manager. Reclaim them and release the components' budget; the
-                // copy-ledger entries are retained for post-terminal
-                // observability.
-                self.reclaim_flow_resources(flow_id, &component_ids);
+                let returned = join_handle.await;
+                self.settle(&handle, &component_ids, returned);
             }
         }
     }
 
+    /// Record how a flow whose task has ended came to end, and reclaim what
+    /// it held. Returns the state it ended in.
+    ///
+    /// # COLD PATH — called once per flow.
+    fn settle(
+        &mut self,
+        handle: &FlowDriverHandle,
+        component_ids: &[ComponentId],
+        returned: Result<DriverReturn, JoinError>,
+    ) -> FlowState {
+        let flow_id = handle.flow_id;
+        let outcome = match returned {
+            Ok((_, state, stats)) => {
+                debug!(flow_id = %flow_id, state = %state, "flow reaped");
+                FlowOutcome {
+                    state,
+                    // The cancellation token is shared with the driver, so its
+                    // reason is the one the driver set.
+                    reason: handle.cancellation.reason().cloned(),
+                    duration: Some(stats.total_duration),
+                }
+            }
+            Err(e) => {
+                error!(flow_id = %flow_id, error = %e, "flow task panicked");
+                // A panicked driver never reached its own terminal state, and
+                // reporting the flow as merely "not found" would hide the
+                // panic from whoever is waiting on it.
+                FlowOutcome {
+                    state: FlowState::Failed,
+                    reason: Some(CancellationReason::DownstreamError {
+                        component: ComponentId::new(0),
+                        error: ProcessError::Internal(format!(
+                            "the flow driver task panicked: {e}"
+                        )),
+                    }),
+                    duration: None,
+                }
+            }
+        };
+        let state = outcome.state;
+        self.retire(flow_id, component_ids, outcome);
+        state
+    }
+
+    /// Keep a flow's outcome and reclaim what it held.
+    ///
+    /// The driver task is gone, so any buffers the flow's components still
+    /// held are orphaned in the resource manager. They are reclaimed and the
+    /// components' budget released; the copy-ledger entries are retained for
+    /// post-terminal observability.
+    fn retire(&mut self, flow_id: FlowId, component_ids: &[ComponentId], outcome: FlowOutcome) {
+        self.retain_outcome(flow_id, outcome);
+        self.reclaim_flow_resources(flow_id, component_ids);
+    }
+
     /// Remember how a flow ended, evicting the oldest once the cap is reached.
+    ///
+    /// Nothing is evicted once the reactor is shutting down. It accepts no
+    /// more flows, so there is no growth to bound, and whoever shut it down is
+    /// about to ask how each of its flows ended.
     ///
     /// # COLD PATH — called once per flow, at reap.
     fn retain_outcome(&mut self, flow_id: FlowId, outcome: FlowOutcome) {
         self.outcomes.insert(flow_id, outcome);
-        while self.outcomes.len() > MAX_RETAINED_OUTCOMES {
+        while !self.shutting_down && self.outcomes.len() > MAX_RETAINED_OUTCOMES {
             // Flow ids increase monotonically, so the lowest key is the oldest.
             let Some(&oldest) = self.outcomes.keys().next() else {
                 break;
@@ -613,16 +627,19 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
         }
     }
 
-    /// Gracefully shut down all flows.
+    /// Stop every flow, and report how each of them ended.
+    ///
+    /// Each flow is asked to stop, and has until `timeout` — one deadline for
+    /// all of them — to deliver what it has in flight, complete its sinks, and
+    /// tear its components down. A flow that has not finished by then is
+    /// aborted and recorded as failed: nothing says that what it was holding
+    /// reached its destination.
     async fn shutdown(&mut self, timeout: Duration) -> ShutdownResult {
+        // Flows that are already over ended on their own account, not in this
+        // shutdown. They are settled first so that they are not counted.
+        self.reap_completed_flows().await;
         self.shutting_down = true;
-        let mut result = ShutdownResult {
-            completed: 0,
-            cancelled: 0,
-            timed_out: 0,
-        };
 
-        // Cancel all active flows.
         for entry in self.flows.values() {
             entry
                 .handle
@@ -630,19 +647,80 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                 .cancel(CancellationReason::OperatorRequest);
         }
 
-        // Wait for all flows to complete within timeout.
-        let deadline = Instant::now() + timeout;
-        while !self.flows.is_empty() && Instant::now() < deadline {
-            self.reap_completed_flows().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // The flows run concurrently, each in its own task, so waiting for
+        // them one after another takes as long as the slowest.
+        let began = Instant::now();
+        let mut result = ShutdownResult::default();
+        for (_, entry) in std::mem::take(&mut self.flows) {
+            let FlowEntry {
+                handle,
+                mut join_handle,
+                component_ids,
+            } = entry;
+            let remaining = timeout.saturating_sub(began.elapsed());
+            let returned = match tokio::time::timeout(remaining, &mut join_handle).await {
+                Ok(returned) => Some(returned),
+                Err(_) => abort(join_handle).await,
+            };
+            match returned {
+                Some(returned) => match self.settle(&handle, &component_ids, returned) {
+                    FlowState::Completed => result.completed += 1,
+                    FlowState::Cancelled => result.cancelled += 1,
+                    _ => result.failed += 1,
+                },
+                None => {
+                    self.settle_aborted(&handle, &component_ids, timeout);
+                    result.timed_out += 1;
+                }
+            }
         }
-
-        // Count remaining (timed out) flows.
-        result.timed_out = self.flows.len();
-        result.cancelled = 0; // Simplified for Phase 0
-        result.completed = 0;
 
         info!(result = %result, "reactor shutdown complete");
         result
+    }
+
+    /// Record a flow that shutdown had to abort, and reclaim what it held.
+    ///
+    /// If the flow was already failing — one sink had refused to flush before
+    /// another hung — that failure stands as the reason, being the first.
+    ///
+    /// # COLD PATH — called at most once per flow.
+    fn settle_aborted(
+        &mut self,
+        handle: &FlowDriverHandle,
+        component_ids: &[ComponentId],
+        timeout: Duration,
+    ) {
+        let flow_id = handle.flow_id;
+        warn!(
+            flow_id = %flow_id,
+            timeout = ?timeout,
+            "flow did not stop in time and was aborted"
+        );
+        handle
+            .cancellation
+            .escalate(CancellationReason::ShutdownTimeout { timeout });
+        let outcome = FlowOutcome {
+            state: FlowState::Failed,
+            reason: handle.cancellation.reason().cloned(),
+            // Only the driver measures how long its flow ran.
+            duration: None,
+        };
+        self.retire(flow_id, component_ids, outcome);
+    }
+}
+
+/// Abort a flow's task.
+///
+/// Returns what the task returned if it ended by itself before the abort took
+/// effect, or `None` if it was cut short.
+///
+/// # COLD PATH — called only for a flow that outlasts a shutdown.
+async fn abort(join_handle: JoinHandle<DriverReturn>) -> Option<Result<DriverReturn, JoinError>> {
+    join_handle.abort();
+    match tokio::time::timeout(ABORT_GRACE, join_handle).await {
+        Ok(Err(e)) if e.is_cancelled() => None,
+        Ok(returned) => Some(returned),
+        Err(_) => None,
     }
 }

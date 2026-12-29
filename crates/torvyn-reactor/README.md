@@ -73,7 +73,9 @@ flowchart TD
 | Type | Description |
 |---|---|
 | `FlowDriver` | Executes a single flow as one Tokio task |
-| `FlowDriverHandle` | Control handle for an in-flight flow (cancel, inspect) |
+| `FlowDriverHandle` | Control handle for an in-flight flow: cancel it, or read the state it is in |
+| `FlowOutcome` | How a flow ended, why, and how long it ran |
+| `ShutdownResult` | How the flows a shutdown stopped ended: completed, cancelled, failed, or aborted |
 | `ReactorHandle` | External API to the reactor coordinator |
 | `FlowTopology` | Directed graph of stages and stream connections |
 | `StageDefinition` | Metadata and configuration for a single stage |

@@ -1585,6 +1585,104 @@ async fn test_real_sink_that_cannot_complete_fails_the_flow() {
     );
 }
 
+/// A host that stops two endless pipelines reports how each of them ended,
+/// which is known only once its sink has been completed. One sink can be. The
+/// other was told to expect more elements than it will ever get, so it
+/// refuses, as one that could not flush would.
+///
+/// The host used to say `Instantiated` of both while they ran, record both as
+/// cancelled when they had stopped, and count neither.
+#[tokio::test]
+async fn test_host_reports_how_a_pipeline_it_stopped_ended() {
+    use torvyn_host::{HostBuilder, ShutdownOutcome};
+
+    const ENDLESS: u64 = u64::MAX;
+    let mut flushes = host_e2e_flow(ENDLESS);
+    flushes
+        .nodes
+        .get_mut("sink")
+        .expect("the flow's sink")
+        .config = None;
+    let cannot_flush = host_e2e_flow(ENDLESS);
+
+    let mut host = HostBuilder::new()
+        .with_flow_definition("flushes", flushes)
+        .with_flow_definition("cannot-flush", cannot_flush)
+        .build()
+        .await
+        .expect("host must build");
+    let flushes = host.start_flow("flushes").await.expect("flow must start");
+    let cannot_flush = host
+        .start_flow("cannot-flush")
+        .await
+        .expect("flow must start");
+
+    // Both are seen to be running, and have got somewhere.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for flow in [flushes, cannot_flush] {
+        loop {
+            let delivered = host
+                .observability()
+                .snapshot(flow)
+                .map_or(0, |snapshot| snapshot.elements_delivered);
+            if delivered >= 50 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "flow {flow} delivered only {delivered} elements"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            host.flow_state(flow).await.expect("state"),
+            FlowState::Running
+        );
+    }
+
+    let outcome = host.shutdown().await.expect("both flows must stop in time");
+    assert_eq!(
+        outcome,
+        ShutdownOutcome {
+            completed: 0,
+            cancelled: 1,
+            failed: 1,
+            timed_out: 0,
+        }
+    );
+
+    let records = host.list_flows().await;
+    let record = |flow| {
+        records
+            .iter()
+            .find(|record| record.flow_id == flow)
+            .expect("the flow's record")
+    };
+    assert_eq!(record(flushes).state, FlowState::Cancelled);
+    assert_eq!(record(cannot_flush).state, FlowState::Failed);
+
+    // The failure names the sink, with the guest's own account of it.
+    let sink = record(cannot_flush)
+        .stages
+        .iter()
+        .find(|stage| stage.name == "sink")
+        .expect("the flow's sink");
+    let failure = host.flow_outcome(cannot_flush).await.expect("outcome");
+    assert_eq!(failure.failing_component(), Some(sink.component_id));
+    let error = failure.component_error().expect("an error").to_string();
+    assert!(
+        error.contains(&format!("expected {ENDLESS} elements, received")),
+        "{error}"
+    );
+
+    // And nothing that was in flight was lost on the way out.
+    let snapshot = host
+        .observability()
+        .snapshot(flushes)
+        .expect("the flow's metrics");
+    assert_eq!(snapshot.elements_delivered, snapshot.elements_total);
+}
+
 // ===========================================================================
 // A sink that asks to pause
 // ===========================================================================

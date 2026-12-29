@@ -241,6 +241,15 @@ pub async fn execute_command(
         Command::Run(args) => {
             let result = run::execute(args, ctx).await?;
             render_and_check(ctx, &result)?;
+            // The flow stopped in good order, but the run was interrupted,
+            // and a script that chained something after it must not carry on
+            // as though it had finished.
+            if result.data.stopped_by == Some(run::StopCause::Sigint) {
+                return Err(CliError::Interrupted {
+                    signal: torvyn_host::ShutdownSignal::Interrupt,
+                    unfinished: None,
+                });
+            }
         }
         Command::Trace(args) => {
             let result = trace::execute(args, ctx).await?;

@@ -78,8 +78,18 @@ pub fn render_cli_error(ctx: &OutputContext, err: &CliError) {
                 "This command will be available in a future release (Part B).",
             );
         }
-        // The command's own output already stated the failure.
-        CliError::AlreadyReported => {}
+        CliError::Interrupted {
+            signal,
+            unfinished: Some(unfinished),
+        } => {
+            print_error_header(ctx, &format!("{unfinished} ({signal})"));
+        }
+        // The command's own output already stated the failure, or that it was
+        // stopped.
+        CliError::AlreadyReported
+        | CliError::Interrupted {
+            unfinished: None, ..
+        } => {}
     }
 }
 

@@ -22,6 +22,7 @@ use output::OutputContext;
 /// - 1: Command failed (validation error, runtime error, etc.)
 /// - 2: Usage error (bad arguments, missing required flags)
 /// - 3: Environment error (missing tools, configuration issues)
+/// - 130: Interrupted by Ctrl+C (143: by SIGTERM, before a flow had drained)
 fn main() {
     let cli = Cli::parse();
 

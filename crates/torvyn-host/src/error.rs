@@ -102,7 +102,7 @@ impl fmt::Display for HostError {
                     "[E0910] Graceful shutdown timed out after {timeout:?} with \
                      {flows_remaining} flow(s) still active. \
                      Force-terminated remaining flows. \
-                     Consider increasing `shutdown_timeout` in Torvyn.toml."
+                     Consider a longer `HostBuilder::with_shutdown_timeout`."
                 )
             }
             HostError::Internal(msg) => {
@@ -455,7 +455,9 @@ mod tests {
         assert!(msg.contains("E0910"));
         assert!(msg.contains("30s"));
         assert!(msg.contains("2 flow(s)"));
-        assert!(msg.contains("shutdown_timeout"));
+        // The setting it names is one that exists: there is no manifest key.
+        assert!(msg.contains("HostBuilder::with_shutdown_timeout"));
+        assert!(!msg.contains("Torvyn.toml"));
     }
 
     #[test]

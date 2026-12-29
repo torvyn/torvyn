@@ -158,14 +158,26 @@ pub enum ReactorEvent {
 // ShutdownResult
 // ---------------------------------------------------------------------------
 
-/// Result of a graceful reactor shutdown.
-#[derive(Clone, Debug)]
+/// How the flows that were running when the reactor shut down ended, each
+/// counted once.
+///
+/// A flow that ended before the shutdown began is not counted.
+/// [`ReactorHandle::flow_outcome`](crate::ReactorHandle::flow_outcome) still
+/// answers for it, and for each flow counted here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShutdownResult {
-    /// Number of flows that completed normally during shutdown.
+    /// Flows whose sources finished before the shutdown reached them, and
+    /// that then completed.
     pub completed: usize,
-    /// Number of flows that were forcefully cancelled.
+    /// Flows that stopped as they were asked to: what they had in flight was
+    /// delivered, and every sink completed.
     pub cancelled: usize,
-    /// Number of flows that timed out during drain.
+    /// Flows that failed, whether before the shutdown reached them or as they
+    /// stopped: a sink could not flush, say, or what was in flight could not
+    /// be delivered in time.
+    pub failed: usize,
+    /// Flows that had not stopped when the shutdown's timeout passed, and were
+    /// aborted.
     pub timed_out: usize,
 }
 
@@ -173,8 +185,8 @@ impl std::fmt::Display for ShutdownResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ShutdownResult(completed={}, cancelled={}, timed_out={})",
-            self.completed, self.cancelled, self.timed_out
+            "ShutdownResult(completed={}, cancelled={}, failed={}, timed_out={})",
+            self.completed, self.cancelled, self.failed, self.timed_out
         )
     }
 }

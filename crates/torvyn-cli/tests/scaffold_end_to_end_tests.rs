@@ -744,6 +744,401 @@ fn a_sink_is_completed_then_torn_down_and_a_failed_flush_fails_the_run() {
     }
 }
 
+/// A pipeline whose source never finishes ends only by being stopped, and
+/// stopping it must do what finishing does: deliver what is in flight, let the
+/// sink flush, and report a sink that could not.
+///
+/// None of that was so. `run` asked how the flow had ended just before it
+/// stopped it, so it always answered `Instantiated` and exited 0, and a sink
+/// that then failed to flush was reported as a success. SIGTERM, which the
+/// deployment guide says drains the flow, killed the process with nothing
+/// flushed. And Ctrl+C exited 0, where the CLI reference says 130.
+///
+/// The scaffolded source is patched never to finish, and the sink to hold what
+/// it receives until it is completed and then to flush it: at once, slowly, or
+/// not at all, as its node is configured. One build serves every case, and
+/// each has a manifest of its own.
+#[cfg(unix)]
+#[test]
+fn an_endless_pipeline_is_drained_when_stopped_and_reports_how_that_went() {
+    let workspace = TempDir::new().expect("temp workspace");
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["init", "endless", "--template", "full-pipeline"])
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+    let project = workspace.path().join("endless");
+
+    patch(
+        &project.join("components/source/src/lib.rs"),
+        &[("if count > 1000 {", "if count == u64::MAX {")],
+    );
+    patch(
+        &project.join("components/sink/src/lib.rs"),
+        &[
+            (
+                "struct Sink;",
+                "static FLUSH: std::sync::OnceLock<String> = std::sync::OnceLock::new();\n\
+                 static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n\
+                 \n\
+                 struct Sink;",
+            ),
+            (
+                "    fn init(_config: String) -> Result<(), ProcessError> {",
+                "    fn init(config: String) -> Result<(), ProcessError> {\n\
+                 \x20       let _ = FLUSH.set(config);",
+            ),
+            (
+                "        println!(\"{text}\");",
+                "        assert!(!text.is_empty());\n\
+                 \x20       if HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 100 {\n\
+                 \x20           println!(\"[test] streaming\");\n\
+                 \x20       }",
+            ),
+            (
+                "    fn complete() -> Result<(), ProcessError> {",
+                "    fn complete() -> Result<(), ProcessError> {\n\
+                 \x20       println!(\"[test] flushing\");\n\
+                 \x20       match FLUSH.get().map(String::as_str) {\n\
+                 \x20           Some(\"fails\") => return Err(ProcessError::Internal(\"disk full\".into())),\n\
+                 \x20           Some(\"slow\") => std::thread::sleep(std::time::Duration::from_secs(4)),\n\
+                 \x20           _ => {}\n\
+                 \x20       }\n\
+                 \x20       let held = HELD.load(std::sync::atomic::Ordering::Relaxed);\n\
+                 \x20       println!(\"[test] flushed {held}\");",
+            ),
+        ],
+    );
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["build"])
+        .current_dir(&project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .success();
+
+    let manifest = std::fs::read_to_string(project.join("Torvyn.toml")).expect("read manifest");
+    let sink_node =
+        "[flow.main.nodes.sink]\ncomponent = \"sink\"\ninterface = \"torvyn:streaming/sink\"";
+    assert_eq!(
+        manifest.matches(sink_node).count(),
+        1,
+        "the template no longer declares its sink the way this test edits:\n{manifest}"
+    );
+    for flush in ["fails", "slow"] {
+        std::fs::write(
+            project.join(format!("{flush}.toml")),
+            manifest.replacen(sink_node, &format!("{sink_node}\nconfig = \"{flush}\""), 1),
+        )
+        .expect("write manifest");
+    }
+    const FLUSHES: &str = "Torvyn.toml";
+    const FAILS: &str = "fails.toml";
+    const SLOW: &str = "slow.toml";
+
+    // Each case waits on a pipeline of its own, so they are run together.
+    std::thread::scope(|cases| {
+        // Stopped by its time limit, a run did what it was asked to. Every
+        // element the source produced reached the sink, which flushed them.
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &[
+                    "--format",
+                    "json",
+                    "run",
+                    "--manifest",
+                    FLUSHES,
+                    "--timeout",
+                    "1s",
+                ],
+                &[],
+            );
+            run.drained_with("timeout");
+            assert_eq!(run.code, Some(0), "{run:?}");
+        });
+        // So did one that a service manager stopped.
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &["--format", "json", "run", "--manifest", FLUSHES],
+                &[("[test] streaming", "TERM")],
+            );
+            run.drained_with("sigterm");
+            assert_eq!(run.code, Some(0), "{run:?}");
+        });
+        // Ctrl+C drains it just the same, and exits as an interrupted command
+        // does, so that a script does not carry on after it.
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &["--format", "json", "run", "--manifest", FLUSHES],
+                &[("[test] streaming", "INT")],
+            );
+            run.drained_with("sigint");
+            assert_eq!(run.code, Some(130), "{run:?}");
+        });
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &["run", "--manifest", FLUSHES],
+                &[("[test] streaming", "INT")],
+            );
+            assert_eq!(run.code, Some(130), "{run:?}");
+            for expected in [
+                "Flow state:  Cancelled",
+                "Stopped by:  Ctrl+C",
+                "Errors:  0",
+            ] {
+                assert!(run.stderr.contains(expected), "no {expected:?}: {run:?}");
+            }
+            assert!(!run.stderr.contains("error:"), "{run:?}");
+        });
+
+        // However it is stopped, a sink that cannot flush fails the run.
+        for (args, signals) in [
+            (&["--timeout", "1s"][..], &[][..]),
+            (&[], &[("[test] streaming", "INT")]),
+            (&[], &[("[test] streaming", "TERM")]),
+        ] {
+            let project = &project;
+            cases.spawn(move || {
+                let run = Stopped::run(
+                    project,
+                    &[&["run", "--manifest", FAILS], args].concat(),
+                    signals,
+                );
+                assert_eq!(run.code, Some(1), "{run:?}");
+                for expected in [
+                    "Flow state:  Failed",
+                    "flow \"main\" failed",
+                    "component \"sink\"",
+                    "disk full",
+                ] {
+                    assert!(run.stderr.contains(expected), "no {expected:?}: {run:?}");
+                }
+            });
+        }
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &[
+                    "--format",
+                    "json",
+                    "run",
+                    "--manifest",
+                    FAILS,
+                    "--timeout",
+                    "1s",
+                ],
+                &[],
+            );
+            assert_eq!(run.code, Some(1), "{run:?}");
+            let report = json_document(&run.stdout);
+            assert_eq!(report["success"], false, "{report}");
+            assert_eq!(report["data"]["flow_state"], "Failed", "{report}");
+            assert_eq!(report["data"]["stopped_by"], "timeout", "{report}");
+            let detail = report["failure"]["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("disk full"), "{report}");
+        });
+        // A benchmark stops the flow too, once it has measured it.
+        cases.spawn(|| {
+            let bench = Stopped::run(
+                &project,
+                &[
+                    "bench",
+                    "--manifest",
+                    FAILS,
+                    "--warmup",
+                    "0s",
+                    "--duration",
+                    "1s",
+                ],
+                &[],
+            );
+            assert_eq!(bench.code, Some(1), "{bench:?}");
+            for expected in ["component \"sink\"", "disk full", "failed afterwards"] {
+                assert!(
+                    bench.stderr.contains(expected),
+                    "no {expected:?}: {bench:?}"
+                );
+            }
+        });
+
+        // The time a sink takes to flush is not time the flow was streaming.
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &[
+                    "--format",
+                    "json",
+                    "run",
+                    "--manifest",
+                    SLOW,
+                    "--timeout",
+                    "1s",
+                ],
+                &[],
+            );
+            run.drained_with("timeout");
+            assert_eq!(run.code, Some(0), "{run:?}");
+            let duration = json_document(&run.stdout)["data"]["duration_secs"]
+                .as_f64()
+                .expect("a duration");
+            assert!(
+                (1.0..4.0).contains(&duration),
+                "stopped after 1 s and flushed for 4 s, yet reported {duration} s"
+            );
+        });
+        // A second Ctrl+C gives up on a flush that is taking too long, and
+        // says what that may have cost.
+        cases.spawn(|| {
+            let run = Stopped::run(
+                &project,
+                &["run", "--manifest", SLOW],
+                &[("[test] streaming", "INT"), ("[test] flushing", "INT")],
+            );
+            assert_eq!(run.code, Some(130), "{run:?}");
+            assert!(!run.stdout.contains("[test] flushed"), "{run:?}");
+            assert!(
+                run.stderr.contains("stopped before it had drained"),
+                "{run:?}"
+            );
+        });
+    });
+}
+
+/// Replace each of `edits` in a scaffolded source file, each of which must be
+/// there exactly once.
+#[cfg(unix)]
+fn patch(file: &std::path::Path, edits: &[(&str, &str)]) {
+    let mut source = std::fs::read_to_string(file).expect("read the component");
+    for (from, to) in edits {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "the template no longer contains what this test patches ({from:?}):\n{source}"
+        );
+        source = source.replacen(from, to, 1);
+    }
+    std::fs::write(file, source).expect("write the component");
+}
+
+/// How a `torvyn` command that something stopped came to end.
+#[cfg(unix)]
+struct Stopped {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "exit code {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.code, self.stdout, self.stderr
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Stopped {
+    /// Run `torvyn` with `args`, sending it each of `signals` in turn once its
+    /// pipeline has printed the line that signal waits for.
+    fn run(project: &std::path::Path, args: &[&str], signals: &[(&str, &str)]) -> Self {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::{Command, Stdio};
+
+        /// No case here takes a tenth of this; one that hangs must not hang
+        /// the test.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin("torvyn"))
+            .args(args)
+            .current_dir(project)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start torvyn");
+        let pid = child.id().to_string();
+
+        let mut stderr = child.stderr.take().expect("piped");
+        let stderr = std::thread::spawn(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).expect("read stderr");
+            text
+        });
+
+        // Killing it when time is up ends its output, which ends the reading.
+        let (finished, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let pid = pid.clone();
+            std::thread::spawn(move || {
+                let timed_out = wait.recv_timeout(PATIENCE).is_err();
+                if timed_out {
+                    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+                }
+                timed_out
+            })
+        };
+
+        let mut signals = signals.iter().peekable();
+        let mut stdout = String::new();
+        for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
+            let line = line.expect("read stdout");
+            if let Some((_, signal)) = signals.next_if(|(after, _)| *after == line) {
+                let sent = Command::new("kill")
+                    .args([&format!("-{signal}"), &pid])
+                    .status()
+                    .expect("run kill");
+                assert!(sent.success(), "could not send SIG{signal}");
+            }
+            stdout.push_str(&line);
+            stdout.push('\n');
+        }
+        let status = child.wait().expect("wait for torvyn");
+        let _ = finished.send(());
+
+        let stopped = Self {
+            code: status.code(),
+            stdout,
+            stderr: stderr.join().expect("read stderr"),
+        };
+        assert!(
+            !watchdog.join().expect("watchdog"),
+            "torvyn {args:?} did not stop within {PATIENCE:?}: {stopped:?}"
+        );
+        assert!(
+            signals.next().is_none(),
+            "torvyn {args:?} ended before it was sent every signal: {stopped:?}"
+        );
+        stopped
+    }
+
+    /// Assert that the flow was stopped by `cause` in good order: every
+    /// element that entered it was delivered, and the sink flushed them all.
+    fn drained_with(&self, cause: &str) {
+        let report = json_document(&self.stdout);
+        let data = &report["data"];
+        assert_eq!(report["success"], true, "{self:?}");
+        assert_eq!(data["flow_state"], "Cancelled", "{self:?}");
+        assert_eq!(data["stopped_by"], cause, "{self:?}");
+        assert_eq!(data["failed"], false, "{self:?}");
+
+        let produced = data["elements_processed"].as_u64().expect("a count");
+        assert!(produced > 100, "{self:?}");
+        assert_eq!(data["elements_delivered"], produced, "{self:?}");
+        assert!(
+            self.stdout
+                .contains(&format!("[test] flushed {produced}\n")),
+            "the sink did not flush the {produced} elements it was sent: {self:?}"
+        );
+    }
+}
+
 /// A sink answering `pause` holds its pipeline back, as the contract says.
 ///
 /// `pause` means "accepted, but pause upstream delivery", and the runtime

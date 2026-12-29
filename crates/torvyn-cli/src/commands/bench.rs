@@ -357,10 +357,6 @@ pub async fn execute(
     let end_snapshot = host.observability().snapshot(flow_id);
     let end_pools = PoolReading::of(&host);
 
-    // How the flow ended, read before shutdown. A flow that died partway
-    // through still produces numbers, and they describe the time before it
-    // died rather than the pipeline's performance.
-    let outcome = host.flow_outcome(flow_id).await.ok();
     // The flow's shape, to label components and queues by the names the
     // manifest gives them.
     let (stages, streams) = host
@@ -371,8 +367,16 @@ pub async fn execute(
         .map(|record| (record.stages, record.streams))
         .unwrap_or_default();
 
-    // Shutdown.
+    // Shutdown, which is when a flow the window did not see the end of stops:
+    // it drains, and its sinks flush. One that would not stop is aborted, and
+    // its outcome says so.
     host.shutdown().await.ok();
+
+    // How the flow ended — asked now that it has, so that a sink that could
+    // not flush as the benchmark stopped it is not reported as a success. A
+    // flow that died partway through still produces numbers, and they describe
+    // the time before it died rather than the pipeline's performance.
+    let outcome = host.flow_outcome(flow_id).await.ok();
 
     // A flow that ended during warmup was never measured under load. Report its
     // whole run instead — the counters from flow start to completion, over the
@@ -473,9 +477,13 @@ pub async fn execute(
     Ok(match outcome.filter(torvyn_host::FlowOutcome::failed) {
         Some(failed) => command_result.failed(
             super::run::describe_failure(&flow_name, &failed, &stages),
-            "The figures above cover the time before the flow stopped, so they do not \
-             measure the pipeline's throughput."
-                .to_owned(),
+            if finished_in_warmup || finished_in_measurement {
+                "The figures above cover the time before the flow stopped, so they do not \
+                 measure the pipeline's throughput."
+            } else {
+                "The flow ran for the whole of the measurement window, which the figures \
+                 above cover, and failed afterwards, as the benchmark stopped it."
+            },
         ),
         None => command_result,
     })

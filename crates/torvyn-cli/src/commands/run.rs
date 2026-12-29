@@ -10,6 +10,13 @@
 //! logs it and the reactor stores the reason — but the CLI installs no log
 //! subscriber and never asked the reactor, so nothing reached the user.
 //!
+//! A flow whose source never finishes ends only by being stopped: by
+//! `--timeout`, Ctrl+C, or the SIGTERM a service manager sends. Stopping is
+//! where such a flow delivers what it has in flight and its sinks flush, so
+//! how it ended is asked once it has stopped. It used to be asked just before,
+//! which reported a sink that could not flush as a success; and SIGTERM was
+//! not handled at all, so it ended the process with nothing flushed.
+//!
 //! The summary reports what was measured and nothing else. Its element count
 //! was the number of component invocations — three per element in a
 //! three-stage pipeline, plus the source's final empty pull — so a run of
@@ -24,15 +31,50 @@ use crate::output::terminal;
 use crate::output::{CommandResult, HumanRenderable, OutputContext};
 use serde::Serialize;
 use std::time::{Duration, Instant};
-use torvyn_host::{CancellationReason, FlowOutcome, FlowStage};
+use torvyn_host::{
+    CancellationReason, FlowOutcome, FlowStage, HostError, ShutdownSignal, ShutdownSignals,
+};
 use torvyn_observability::FlowMetricsSnapshot;
+use torvyn_types::FlowState;
+
+/// What stopped a flow that had not finished by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopCause {
+    /// The run reached its `--timeout`.
+    Timeout,
+    /// Ctrl+C.
+    Sigint,
+    /// SIGTERM, which a service manager or container runtime sends to stop a
+    /// process.
+    Sigterm,
+}
+
+impl From<ShutdownSignal> for StopCause {
+    fn from(signal: ShutdownSignal) -> Self {
+        match signal {
+            ShutdownSignal::Interrupt => Self::Sigint,
+            ShutdownSignal::Terminate => Self::Sigterm,
+        }
+    }
+}
+
+impl std::fmt::Display for StopCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "--timeout",
+            Self::Sigint => "Ctrl+C",
+            Self::Sigterm => "SIGTERM",
+        })
+    }
+}
 
 /// Result of `torvyn run`.
 #[derive(Debug, Serialize)]
 pub struct RunResult {
     /// How long the flow ran, in seconds: as the runtime measured it, from
     /// the flow entering `Running` to its terminal state, or — for a run
-    /// stopped early by `--timeout` or Ctrl+C — until it was stopped.
+    /// stopped early by `--timeout` or a signal — until it was told to stop.
     pub duration_secs: f64,
     /// Elements the flow's sources produced, each counted once however many
     /// stages it passed through.
@@ -62,6 +104,10 @@ pub struct RunResult {
     /// read it from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow_stopped_because: Option<String>,
+    /// What stopped it, when it did not finish by itself. Absent for a flow
+    /// that had completed by the time it was told to stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StopCause>,
     /// Whether the flow ended in a failed state.
     ///
     /// Kept out of the human summary — the error printed after it says so far
@@ -95,7 +141,9 @@ impl HumanRenderable for RunResult {
         // already conveys; a failed flow's reason is restated below as an
         // error, in terms of the node names the manifest uses rather than the
         // component ids the reason carries.
-        if !self.failed && self.flow_state != "Completed" {
+        if let Some(cause) = self.stopped_by {
+            terminal::print_kv(ctx, "Stopped by", &cause.to_string());
+        } else if !self.failed && self.flow_state != "Completed" {
             if let Some(reason) = &self.flow_stopped_because {
                 terminal::print_kv(ctx, "Stopped because", reason);
             }
@@ -112,12 +160,15 @@ impl HumanRenderable for RunResult {
 /// - Components must be compiled (or builds are triggered implicitly).
 ///
 /// # Postconditions
-/// - Pipeline runs to completion (or until `--timeout` or Ctrl+C).
+/// - Pipeline runs to completion, or until `--timeout`, Ctrl+C or SIGTERM and
+///   then until it has drained.
 /// - Returns summary statistics.
 ///
 /// # Errors
 /// - [`CliError::Config`] if manifest is missing or invalid.
 /// - [`CliError::Runtime`] if pipeline execution fails.
+/// - [`CliError::Interrupted`] if a signal arrives while the flow is
+///   stopping, which abandons it.
 pub async fn execute(
     args: &RunArgs,
     ctx: &OutputContext,
@@ -209,42 +260,77 @@ pub async fn execute(
 
     let start = Instant::now();
 
-    // Wait for the flow to reach a terminal state, stopping early on timeout or
-    // Ctrl+C. Only this flow is active, so `wait_for_all_flows` waits for it.
-    let ctrl_c = tokio::signal::ctrl_c();
-    match timeout {
-        Some(timeout_dur) => {
-            tokio::select! {
-                () = host.wait_for_all_flows() => {}
-                _ = tokio::time::sleep(timeout_dur) => {}
-                _ = ctrl_c => { eprintln!(); }
-            }
+    // From here a signal stops the flow rather than the process. Until here
+    // there was no flow to lose anything, and compiling a large component is
+    // not something to make Ctrl+C wait for.
+    let mut signals = ShutdownSignals::listen().map_err(|e| CliError::Runtime {
+        detail: format!("Failed to listen for signals: {e}"),
+        context: Some(flow_name.clone()),
+    })?;
+
+    // Wait for the flow to reach a terminal state, or for something to stop
+    // it. Only this flow is active, so `wait_for_all_flows` waits for it.
+    let time_limit = async {
+        match timeout {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
         }
-        None => {
-            tokio::select! {
-                () = host.wait_for_all_flows() => {}
-                _ = ctrl_c => { eprintln!(); }
+    };
+    let stopped_by = tokio::select! {
+        () = host.wait_for_all_flows() => None,
+        () = time_limit => Some(StopCause::Timeout),
+        signal = signals.recv() => Some(StopCause::from(signal)),
+    };
+    let waited = start.elapsed();
+
+    if let Some(cause) = stopped_by {
+        if !ctx.quiet && ctx.format == crate::cli::OutputFormat::Human {
+            match cause {
+                // The terminal echoes Ctrl+C as "^C" without ending the line.
+                StopCause::Sigint => eprintln!(
+                    "\n■ Stopping flow \"{flow_name}\" (Ctrl+C again to stop without draining)"
+                ),
+                StopCause::Timeout | StopCause::Sigterm => {
+                    eprintln!("■ Stopping flow \"{flow_name}\"");
+                }
             }
         }
     }
 
-    let elapsed = start.elapsed();
+    // A flow that was stopped drains here: what is in flight is delivered and
+    // the sinks flush. For one that already ended there is nothing to do, nor
+    // anything for a signal to cut short.
+    tokio::select! {
+        shut_down = host.shutdown() => match shut_down {
+            // A flow that would not stop was aborted, and its outcome says so.
+            Ok(_) | Err(HostError::ShutdownTimeout { .. }) => {}
+            Err(e) => {
+                return Err(CliError::Runtime {
+                    detail: format!("Graceful shutdown failed: {e}"),
+                    context: Some(flow_name.clone()),
+                })
+            }
+        },
+        signal = signals.recv(), if stopped_by.is_some() => {
+            return Err(CliError::Interrupted {
+                signal,
+                unfinished: Some(format!(
+                    "flow \"{flow_name}\" was stopped before it had drained: elements in \
+                     flight, and anything its sinks had buffered, may be lost"
+                )),
+            })
+        }
+    }
 
-    // How the flow ended, read before shutdown so it reflects the flow's own
-    // outcome rather than the shutdown that followed it. The reactor keeps
-    // this after reaping the driver task, which is why it is answerable here.
+    // How the flow ended — asked now that it has. Asked any sooner, a flow
+    // that was stopped would still be running, and a sink that then could not
+    // flush would go unreported. The reactor keeps this after reaping the
+    // driver task, which is why it is answerable here.
     let outcome = host.flow_outcome(flow_id).await.ok();
 
     // The flow's stages, so a failure can name the node the manifest declares
     // rather than the positional component id the runtime uses internally.
     let stages = flow_stages(&host, flow_id).await;
-
-    // Graceful shutdown drains the flow if it was stopped early (timeout/Ctrl+C)
-    // and is a no-op once it has already completed.
-    host.shutdown().await.map_err(|e| CliError::Runtime {
-        detail: format!("Graceful shutdown failed: {e}"),
-        context: Some(flow_name.clone()),
-    })?;
 
     // Report the flow's recorded metrics. The collector retains a flow's
     // metrics after it terminates, so the snapshot is available post-shutdown.
@@ -254,7 +340,13 @@ pub async fn execute(
         .as_ref()
         .map(RunCounts::from_snapshot)
         .unwrap_or_default();
-    let result = build_run_result(flow_name.clone(), elapsed, counts, outcome.as_ref());
+    let result = build_run_result(
+        flow_name.clone(),
+        waited,
+        stopped_by,
+        counts,
+        outcome.as_ref(),
+    );
 
     let elements = result.elements_processed;
     let command_result = CommandResult {
@@ -362,20 +454,32 @@ impl RunCounts {
 
 /// Assemble the run summary from a flow's recorded metrics.
 ///
-/// `waited` is how long the command waited for the flow. The duration
-/// reported is the flow's own, when it ran to an end and the runtime measured
-/// it: the wait also counts the polling interval in which the end was
-/// noticed, which for a short flow is most of it. A flow stopped early has
-/// not finished, so the wait — until it was stopped — is its duration.
+/// `waited` is how long the command waited for the flow, until it ended or
+/// until `stopped_by` cut the wait short. The duration reported for a flow
+/// that ended by itself is its own, as the runtime measured it: the wait also
+/// counts the polling interval in which the end was noticed, which for a short
+/// flow is most of it. A flow that was stopped goes on to drain and flush, and
+/// its own duration counts that too, so the wait is reported instead: the time
+/// it spent streaming.
 ///
 /// COLD PATH — called once when a run finishes.
 fn build_run_result(
     flow_name: String,
     waited: Duration,
+    stopped_by: Option<StopCause>,
     counts: RunCounts,
     outcome: Option<&FlowOutcome>,
 ) -> RunResult {
-    let duration = outcome.and_then(|o| o.duration).unwrap_or(waited);
+    let own = outcome.and_then(|o| o.duration);
+    let duration = match stopped_by {
+        None => own.unwrap_or(waited),
+        // The shorter of the two, because a flow can end by itself just as it
+        // is being stopped, before the command has noticed.
+        Some(_) => own.map_or(waited, |own| own.min(waited)),
+    };
+    // Such a flow was not stopped by anything, if it completed.
+    let stopped_by =
+        stopped_by.filter(|_| outcome.is_none_or(|outcome| outcome.state != FlowState::Completed));
     let duration_secs = duration.as_secs_f64();
     let throughput_elem_per_sec = if duration_secs > 0.0 {
         counts.elements_processed as f64 / duration_secs
@@ -399,6 +503,7 @@ fn build_run_result(
         flow_stopped_because: outcome
             .and_then(|o| o.reason.as_ref())
             .map(ToString::to_string),
+        stopped_by,
         failed: outcome.is_some_and(FlowOutcome::failed),
     }
 }
@@ -587,6 +692,7 @@ mod tests {
         let result = build_run_result(
             "pipeline".into(),
             Duration::from_secs(2),
+            None,
             counts(100, 200, 3),
             Some(&outcome),
         );
@@ -615,6 +721,7 @@ mod tests {
         let result = build_run_result(
             "f".into(),
             Duration::from_millis(60),
+            None,
             counts(1_000, 1_000, 0),
             Some(&outcome),
         );
@@ -622,30 +729,118 @@ mod tests {
         assert!((result.throughput_elem_per_sec - 40_000.0).abs() < 1e-6);
     }
 
-    /// A flow stopped by `--timeout` or Ctrl+C was still running when it was
-    /// asked how it ended, so it has no duration of its own yet: the run
-    /// lasted as long as the command waited.
+    fn cancelled_after(own: Duration) -> FlowOutcome {
+        FlowOutcome {
+            state: FlowState::Cancelled,
+            reason: Some(CancellationReason::OperatorRequest),
+            duration: Some(own),
+        }
+    }
+
+    /// A flow that was stopped goes on to drain and to flush, and its own
+    /// duration counts that. A sink that takes a second to flush is not a
+    /// second of throughput: the run lasted until it was told to stop.
     #[test]
     fn test_build_run_result_uses_the_wait_for_a_flow_stopped_early() {
-        let still_running = FlowOutcome {
-            state: FlowState::Running,
-            reason: None,
+        for cause in [StopCause::Timeout, StopCause::Sigint, StopCause::Sigterm] {
+            let result = build_run_result(
+                "f".into(),
+                Duration::from_secs(4),
+                Some(cause),
+                counts(800, 790, 0),
+                Some(&cancelled_after(Duration::from_secs(5))),
+            );
+            assert_eq!(result.duration_secs, 4.0);
+            assert_eq!(result.throughput_elem_per_sec, 200.0);
+            assert_eq!(result.flow_state, "Cancelled");
+            assert_eq!(result.stopped_by, Some(cause));
+            assert!(!result.failed);
+        }
+    }
+
+    /// A flow can finish by itself in the moment before it is stopped, after
+    /// the command last looked. Nothing stopped it, and its own duration is
+    /// how long it ran.
+    #[test]
+    fn test_build_run_result_for_a_flow_that_finished_as_it_was_being_stopped() {
+        let outcome = FlowOutcome {
+            duration: Some(Duration::from_millis(1_990)),
+            ..completed()
+        };
+        let result = build_run_result(
+            "f".into(),
+            Duration::from_secs(2),
+            Some(StopCause::Sigint),
+            counts(199, 199, 0),
+            Some(&outcome),
+        );
+        assert_eq!(result.duration_secs, 1.99);
+        assert_eq!(result.stopped_by, None);
+    }
+
+    /// A flow aborted because it would not stop has no duration of its own.
+    #[test]
+    fn test_build_run_result_for_a_flow_that_would_not_stop() {
+        let outcome = FlowOutcome {
+            state: FlowState::Failed,
+            reason: Some(CancellationReason::ShutdownTimeout {
+                timeout: Duration::from_secs(30),
+            }),
             duration: None,
         };
         let result = build_run_result(
             "f".into(),
-            Duration::from_secs(4),
-            counts(800, 790, 0),
-            Some(&still_running),
+            Duration::from_secs(3),
+            Some(StopCause::Sigterm),
+            counts(300, 299, 0),
+            Some(&outcome),
         );
-        assert_eq!(result.duration_secs, 4.0);
-        assert_eq!(result.throughput_elem_per_sec, 200.0);
+        assert_eq!(result.duration_secs, 3.0);
+        assert!(result.failed);
+        assert_eq!(result.stopped_by, Some(StopCause::Sigterm));
+
+        let message = describe_failure("main", &outcome, &[]);
+        assert_eq!(
+            message,
+            "flow \"main\" failed: it had not stopped 30s after shutdown began, and was aborted"
+        );
+    }
+
+    /// Consumers of the JSON read what stopped the flow by these names, and
+    /// see none for a flow that nothing stopped.
+    #[test]
+    fn test_what_stopped_a_flow_is_named_in_the_json() {
+        let report = |stopped_by, outcome: &FlowOutcome| {
+            let result = build_run_result(
+                "f".into(),
+                Duration::from_secs(1),
+                stopped_by,
+                counts(1, 1, 0),
+                Some(outcome),
+            );
+            serde_json::to_value(&result).unwrap()
+        };
+        let stopped = cancelled_after(Duration::from_secs(1));
+        for (cause, name) in [
+            (StopCause::Timeout, "timeout"),
+            (StopCause::from(ShutdownSignal::Interrupt), "sigint"),
+            (StopCause::from(ShutdownSignal::Terminate), "sigterm"),
+        ] {
+            assert_eq!(report(Some(cause), &stopped)["stopped_by"], name);
+        }
+        assert!(report(None, &completed()).get("stopped_by").is_none());
     }
 
     #[test]
     fn test_build_run_result_zero_duration_has_zero_throughput() {
         // A zero-duration run must not divide by zero.
-        let result = build_run_result("empty".into(), Duration::ZERO, RunCounts::default(), None);
+        let result = build_run_result(
+            "empty".into(),
+            Duration::ZERO,
+            None,
+            RunCounts::default(),
+            None,
+        );
         assert_eq!(result.throughput_elem_per_sec, 0.0);
         assert_eq!(result.elements_processed, 0);
     }
@@ -691,6 +886,7 @@ mod tests {
         let result = build_run_result(
             "f".into(),
             Duration::from_secs(1),
+            None,
             counts(1, 1, 0),
             Some(&completed()),
         );
@@ -709,6 +905,7 @@ mod tests {
         let result = build_run_result(
             "f".into(),
             Duration::from_secs(1),
+            None,
             counts(2, 2, 1),
             Some(&outcome),
         );
@@ -726,6 +923,7 @@ mod tests {
         let result = build_run_result(
             "f".into(),
             Duration::from_secs(1),
+            None,
             RunCounts::default(),
             None,
         );

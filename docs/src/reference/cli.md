@@ -182,14 +182,14 @@ Options:
   --input <SOURCE>        NOT IMPLEMENTED — refused
   --output <SINK>         NOT IMPLEMENTED — refused
   --limit <N>             NOT IMPLEMENTED — refused
-  --timeout <DURATION>    Maximum execution time (e.g., 30s, 5m)
+  --timeout <DURATION>    Stop the flow after this long (e.g., 30s, 5m)
   --config <KEY=VALUE>    NOT IMPLEMENTED — refused
   --log-level <LEVEL>     info (default) only; any other level refused
 ```
 
-Runs `torvyn check` and `torvyn link` implicitly before execution. Prints a summary when the flow ends — on completion, on `--timeout`, or on Ctrl+C.
+Runs `torvyn check` and `torvyn link` implicitly before execution. Prints a summary when the flow ends — on completion, or once it has been stopped.
 
-`Elements` counts what the flow's sources produced — each element once, however many stages it passes through — and `Delivered` counts what its sinks consumed, one per element per sink. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Duration` is the flow's own, as the runtime measured it from start to end — or, for a run stopped early by `--timeout` or Ctrl+C, the time until it was stopped — and `Throughput` is elements over that duration.
+`Elements` counts what the flow's sources produced — each element once, however many stages it passes through — and `Delivered` counts what its sinks consumed, one per element per sink. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Duration` is the flow's own, as the runtime measured it from start to end — or, for a run stopped early, the time until it was told to stop, not counting how long it then took to drain — and `Throughput` is elements over that duration.
 
 The summary ends with the state the flow terminated in. A flow that failed is reported as a failure: the command names the node that failed and the error it returned, and exits non-zero.
 
@@ -214,9 +214,30 @@ The summary is printed either way — how far the pipeline got before it stopped
 
 Under JSON output the same verdict arrives as a single document: `success` is `false`, a `failure` object carries the detail, and `data.flow_state`, `data.failed`, and `data.flow_stopped_because` carry it structurally.
 
+#### Stopping a flow
+
+A flow whose source never finishes ends when something stops it: `--timeout`, Ctrl+C (SIGINT), or SIGTERM, which is what a service manager or container runtime sends. All three stop it the same way. Its sources are pulled no more, what is in flight is delivered, every sink's `complete` is called so that it flushes what it has buffered, and every component is torn down. The summary follows, with the state the flow ended in and what stopped it:
+
+```
+■ Stopping flow "main"
+
+  -- Summary ------------------------------------------------------------
+  Duration:  1.00s
+  Elements:  34150
+  Delivered:  34150
+  Throughput:  34143 elem/s
+  Errors:  0
+  Flow state:  Cancelled
+  Stopped by:  --timeout
+```
+
+`Cancelled` is a flow that stopped as it was asked to. If a component fails on the last elements, or they cannot be delivered in time, or a sink cannot flush, the flow ends `Failed` instead, and the command reports the failure and exits 1 as it would for a flow that failed while running: what the flow had accepted may not have reached its destination. In JSON, `data.stopped_by` is `"timeout"`, `"sigint"`, or `"sigterm"`; it is absent for a flow that finished by itself. `success` is `true` for a flow that stopped in good order, including one that Ctrl+C stopped: the exit code is what says that the run was interrupted.
+
+Stopping is bounded. Elements in flight have 5 seconds to be delivered, after which any still queued — behind a sink that keeps answering `pause`, for example — are discarded and the flow fails, saying how many; each `complete` and `teardown` call has 5 seconds to return; and a flow that has not stopped after 30 seconds is aborted and reported as failed. A signal that arrives while the flow is stopping — a second one, if it was a signal that stopped it — gives up on it at once, and the command says that elements may have been lost.
+
 Every component error terminates the flow. The reactor's only selectable error policy is `FailFast`, which is what its name says; per-element policies that skip or retry are [Phase 1](https://github.com/torvyn/torvyn/blob/main/documents/ROADMAP.md) work. What the error's category changes today is how it is reported and recorded, not whether the flow survives it.
 
-**Exit codes:** 0 (the flow completed), 1 (the flow failed, or the pipeline could not be started), 2 (validation failed), 130 (interrupted by Ctrl+C)
+**Exit codes:** 0 (the flow completed, or stopped in good order on `--timeout` or SIGTERM), 1 (the flow failed, including while it was being stopped, or the pipeline could not be started), 2 (validation failed), 130 (interrupted by Ctrl+C), 143 (SIGTERM arrived while the flow was already stopping, and cut that short)
 
 ### `torvyn trace`
 
@@ -300,7 +321,7 @@ A benchmark assumes a source that keeps producing. If the flow finishes on its o
 
 Reports are written to `.torvyn/bench/<timestamp>.json`.
 
-A benchmark of a flow that failed is not a benchmark. The figures are still reported — they say how far it got — but the command names the failure and exits non-zero rather than presenting them as a measurement.
+A benchmark of a flow that failed is not a benchmark. The figures are still reported — they say how far it got — but the command names the failure and exits non-zero rather than presenting them as a measurement. That includes a flow that ran for the whole window and failed as the benchmark stopped it, because a sink could not flush: its figures stand, and the report says so.
 
 **Exit codes:** 0 (benchmark completed), 1 (the flow failed, or the pipeline could not be started), 3 (regression detected when comparing)
 
@@ -411,5 +432,6 @@ Environment variables follow the pattern `TORVYN_` + uppercase section + `_` + u
 | 2 | Missing input or prerequisite |
 | 3 | Regression detected (bench comparison) or publish conflict |
 | 130 | Interrupted (Ctrl+C / SIGINT) |
+| 143 | SIGTERM arrived while `torvyn run` was already stopping its flow, and cut that short |
 
 All commands produce structured JSON output with `--format json`, including an `exit_code` field, an `errors` array, and command-specific result fields.

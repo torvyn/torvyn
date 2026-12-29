@@ -94,9 +94,21 @@ Build dashboards around these key metrics: `flow.elements.total` rate (throughpu
 2. Check `pool.available` per tier. Decreasing availability without corresponding increase in throughput suggests buffers are not being returned to the pool.
 3. Check for stale flows: flows that have stopped processing but have not been cleaned up may hold resource references.
 
+## Stopping a Pipeline
+
+`torvyn run` stops its flow on SIGTERM, the signal that `docker stop`, Kubernetes, and systemd send. The flow drains: its sources are pulled no more, elements in flight are delivered, each sink's `complete` is called so that it flushes what it has buffered, and each component is torn down.
+
+The exit code says how that went:
+
+- **0** — the flow drained and every sink flushed.
+- **1** — it did not: a component failed on the last elements, some could not be delivered in time and were discarded, a sink could not flush, or the flow had not stopped after 30 seconds and was aborted. The error says which, and names the component where one is to blame. Alert on this; data the pipeline had accepted may not have reached its destination.
+- **137** — the service manager lost patience and killed the process (SIGKILL). Nothing after that point was flushed.
+
+Avoid the last by allowing the pipeline the time it needs. A flow is given up to 5 seconds to deliver what is in flight, 5 seconds for each sink to flush, 5 seconds for each component to tear down, and 30 seconds in all. Most stop in milliseconds, but `docker stop` waits only 10 seconds by default, and Kubernetes 30. Where a sink may be slow to flush, allow more than 30: `docker stop --time 40`, `terminationGracePeriodSeconds: 40`.
+
 ## Upgrade Procedures
 
 1. **Test the upgrade locally.** Run the new version with your pipeline using `torvyn run` and `torvyn bench`. Compare benchmark results against your baseline.
 2. **Verify contract compatibility.** If the new version includes contract changes, run `torvyn link` against all your component artifacts.
 3. **Rolling upgrade (multi-instance).** If running multiple Torvyn instances behind a load balancer, upgrade instances one at a time. Drain active flows on an instance before upgrading.
-4. **In-place upgrade (single instance).** Stop the running pipeline (`torvyn run` responds to SIGTERM with graceful shutdown — flows drain, components teardown, resources are reclaimed). Replace the binary. Restart.
+4. **In-place upgrade (single instance).** Stop the running pipeline with SIGTERM, and check that it exited 0 (see [Stopping a Pipeline](#stopping-a-pipeline)). Replace the binary. Restart.

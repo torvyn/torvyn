@@ -55,5 +55,7 @@ pub use host::{FlowRecord, FlowStage, FlowStream, HostStatus, TorvynHost};
 // the reactor crate directly.
 pub use inspection::{FlowSummary, InspectionHandle};
 pub use shutdown::ShutdownOutcome;
+#[cfg(feature = "signal")]
+pub use signal::{ShutdownSignal, ShutdownSignals};
 pub use torvyn_reactor::cancellation::CancellationReason;
 pub use torvyn_reactor::FlowOutcome;

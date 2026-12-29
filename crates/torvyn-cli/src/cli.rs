@@ -447,7 +447,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub limit: Option<u64>,
 
-    /// Maximum execution time (e.g., 30s, 5m).
+    /// Stop the flow after this long (e.g., 30s, 5m).
+    ///
+    /// The flow drains and its sinks flush, as on Ctrl+C or SIGTERM.
     #[arg(long)]
     pub timeout: Option<String>,
 

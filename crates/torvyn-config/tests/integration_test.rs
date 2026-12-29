@@ -155,7 +155,7 @@ name = "round-trip"
 version = "1.2.3"
 contract_version = "0.1.0"
 description = "test desc"
-authors = ["Ashutosh Mishra"]
+authors = ["Torvyn Authors"]
 license = "MIT"
 repository = "https://github.com/torvyn/torvyn"
 

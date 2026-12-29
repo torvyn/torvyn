@@ -202,17 +202,9 @@ impl ReactorHandle {
             .await
             .is_err()
         {
-            return ShutdownResult {
-                completed: 0,
-                cancelled: 0,
-                timed_out: 0,
-            };
+            return ShutdownResult::default();
         }
-        rx.await.unwrap_or(ShutdownResult {
-            completed: 0,
-            cancelled: 0,
-            timed_out: 0,
-        })
+        rx.await.unwrap_or_default()
     }
 }
 

@@ -66,7 +66,9 @@ graph TD
 | `FlowRecord` | Metadata for a registered flow |
 | `InspectionHandle` | Handle for querying runtime state (flows, metrics, health) |
 | `FlowSummary` | Snapshot of a flow's current status and statistics |
-| `ShutdownOutcome` | Result of the graceful shutdown sequence |
+| `FlowOutcome` | How a flow ended, and why (re-exported from `torvyn-reactor`) |
+| `ShutdownOutcome` | How the flows a shutdown stopped ended: completed, cancelled, or failed |
+| `ShutdownSignals` / `ShutdownSignal` | Listens for SIGINT and SIGTERM, and says which came (`signal` feature) |
 
 ## Error Types
 
@@ -130,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `builder` | `HostBuilder` and `HostConfig` |
 | `host` | `TorvynHost`, `HostStatus`, `FlowRecord` |
 | `startup` | Startup sequence logic |
-| `shutdown` | Graceful shutdown and `ShutdownOutcome` |
+| `shutdown` | `ShutdownOutcome` |
 | `inspection` | `InspectionHandle` and `FlowSummary` |
 | `signal` | Unix signal handling (feature-gated) |
 | `error` | `HostError`, `StartupError`, `FlowError`, `StartupStage` |

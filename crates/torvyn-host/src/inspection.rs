@@ -61,7 +61,11 @@ impl From<&FlowRecord> for FlowSummary {
 ///
 /// The handle is `Clone`-able and `Send + Sync`. It reads from the host's
 /// flow registry and (in the full implementation) queries the reactor
-/// for detailed flow state.
+/// for detailed flow state. Until it does, the state it gives a flow is the
+/// one the host last recorded: the host asks the reactor when
+/// [`TorvynHost::list_flows`](crate::TorvynHost::list_flows),
+/// [`flow_outcome`](crate::TorvynHost::flow_outcome) or
+/// [`shutdown`](crate::TorvynHost::shutdown) is called, and not in between.
 ///
 /// # Examples
 /// ```no_run

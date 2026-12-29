@@ -191,7 +191,7 @@ While the sink is held back, elements bound for it wait in its input queue. Once
 
 The contract gives a sink no way to announce that it is ready again other than answering a later `push` with `ready`. That is why the wait is timed: the driver offers the sink another element when the wait ends, soon enough to recover quickly from a brief pause, and less and less often while the sink stays paused.
 
-A pause does not hold up the end of a flow. If nothing is left in a paused sink's stream, the flow finishes and the sink is completed at once. If the flow is stopped — `torvyn run --timeout`, Ctrl+C — while a sink is paused, what is already queued for the sink is delivered once the pause ends, provided that is within the drain timeout (5 s); anything still queued then is discarded, as for any drain that runs out of time.
+A pause does not hold up the end of a flow. If nothing is left in a paused sink's stream, the flow finishes and the sink is completed at once. If the flow is stopped — `torvyn run --timeout`, Ctrl+C, SIGTERM — while a sink is paused, what is already queued for the sink is delivered once the pause ends, provided that is within the drain timeout (5 s). Anything still queued then is discarded, and the flow ends `Failed`, saying how many elements were lost.
 
 The waits cannot be set in `Torvyn.toml`. A flow built directly through the reactor API sets them with `FlowConfig::sink_pause`.
 

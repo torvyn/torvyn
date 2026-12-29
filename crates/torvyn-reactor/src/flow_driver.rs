@@ -6,7 +6,7 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -67,7 +67,7 @@ pub struct FlowOutcome {
     /// measures the polling as well: `torvyn run` waits in 25 ms steps, which
     /// more than doubled the duration of a flow that took 26 ms and halved its
     /// throughput. `None` until the flow's task has been reaped, and for a
-    /// flow whose driver panicked.
+    /// flow whose driver panicked or was aborted.
     pub duration: Option<Duration>,
 }
 
@@ -158,15 +158,31 @@ fn cancellation_reason(error: &FlowError, executing: ComponentId) -> Cancellatio
 
 /// Handle for the coordinator to communicate with a running flow driver.
 ///
-/// Kept by the coordinator; dropped to signal the flow driver to stop.
+/// Obtained from [`FlowDriver::handle`] before the driver is run, and kept by
+/// the coordinator while it runs.
 #[derive(Debug)]
 pub struct FlowDriverHandle {
     /// The flow's unique identifier.
     pub flow_id: FlowId,
     /// Cancellation token for this flow.
     pub cancellation: FlowCancellation,
-    /// Current flow state (updated by coordinator on events).
-    pub state: FlowState,
+    /// The flow's state, as its driver publishes it.
+    pub(crate) state: watch::Receiver<FlowState>,
+}
+
+impl FlowDriverHandle {
+    /// The state the flow is in now: `Instantiated` until its driver is first
+    /// polled, then `Running`, then `Draining` from when it begins to stop.
+    ///
+    /// Never a terminal state. That is what [`FlowDriver::run`] returns, with
+    /// how long the flow ran, so whoever holds this handle learns that a flow
+    /// is over and how it went together.
+    ///
+    /// # COLD PATH
+    #[must_use]
+    pub fn state(&self) -> FlowState {
+        *self.state.borrow()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +227,8 @@ pub struct FlowDriver<I: ComponentInvoker, E: EventSink> {
     event_tx: mpsc::Sender<ReactorEvent>,
     /// Current flow state.
     state: FlowState,
+    /// Where `state` is published for [`FlowDriverHandle::state`] to read.
+    live_state: watch::Sender<FlowState>,
     /// For each stage, whether it is a source that was last told to pause.
     ///
     /// A source feeding several streams is told about their congestion
@@ -292,12 +310,26 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             yield_ctrl,
             event_tx,
             state: FlowState::Instantiated,
+            live_state: watch::Sender::new(FlowState::Instantiated),
             sources_paused,
             sink_pauses,
             started_at: None,
             next_global_sequence: 0,
             epoch_anchor: None,
             current_element_sequence: None,
+        }
+    }
+
+    /// A handle through which to stop this flow and see what state it is in
+    /// once [`run`](Self::run) has taken the driver.
+    ///
+    /// # COLD PATH — called once per flow.
+    #[must_use]
+    pub fn handle(&self) -> FlowDriverHandle {
+        FlowDriverHandle {
+            flow_id: self.flow_id,
+            cancellation: self.cancellation.clone(),
+            state: self.live_state.subscribe(),
         }
     }
 
@@ -325,11 +357,10 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     /// # HOT PATH — the inner loop processes elements.
     pub async fn run(mut self) -> (FlowId, FlowState, FlowCompletionStats) {
         // Transition to Running.
-        self.state = FlowState::Running;
         let start_instant = Instant::now();
         self.started_at = Some(start_instant);
         self.epoch_anchor = Some((start_instant, torvyn_types::current_timestamp_ns()));
-        self.emit_state_change(FlowState::Instantiated, FlowState::Running);
+        self.enter_state(FlowState::Running);
 
         info!(flow_id = %self.flow_id, "flow started");
 
@@ -460,8 +491,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         }
 
         // === Draining phase ===
-        self.emit_state_change(FlowState::Running, FlowState::Draining);
-        self.state = FlowState::Draining;
+        self.enter_state(FlowState::Draining);
 
         // Mark all source outputs as complete to prevent further pulls during drain.
         for stage_idx in 0..self.topology.stages.len() {
@@ -473,7 +503,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         }
 
         debug!(flow_id = %self.flow_id, "entering drain phase");
-        self.drain_queues().await;
+        let discarded = self.drain_queues().await;
 
         // === Completion ===
         // No element will reach a sink now, so each is told its stream is over
@@ -485,10 +515,18 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             .cancellation
             .reason()
             .is_some_and(CancellationReason::is_failure);
+        // Elements discarded are lost, which no flow that was only asked to
+        // stop should pass over. Its sinks flush what did reach them all the
+        // same: that is no reason to lose more.
+        if discarded > 0 {
+            self.cancellation
+                .escalate(CancellationReason::DrainTimeout {
+                    timeout: self.timeouts.drain_timeout,
+                    discarded,
+                });
+        }
         if !failing {
-            if let Some(failure) = self.complete_sinks().await {
-                self.cancellation.escalate(failure);
-            }
+            self.complete_sinks().await;
         }
 
         // === Teardown ===
@@ -519,8 +557,7 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
             None => FlowState::Completed,
         };
 
-        self.emit_state_change(FlowState::Draining, terminal_state);
-        self.state = terminal_state;
+        self.enter_state(terminal_state);
 
         let _ = self.event_tx.try_send(ReactorEvent::FlowCompleted {
             flow_id: self.flow_id,
@@ -622,17 +659,18 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     /// Called once, when the flow is ending without failing and its queues
     /// have drained, so no element reaches a sink after it. Every sink is
     /// completed, in topological order, even after one fails: one sink's
-    /// failed flush is no reason to discard what another holds. The first
-    /// failure is returned, as the reason the flow failed.
+    /// failed flush is no reason to discard what another holds. A failure is
+    /// recorded as the reason the flow failed when it happens, the first of
+    /// them standing, so that it is known even if a later sink never returns
+    /// and the flow has to be aborted.
     ///
     /// Each call is an invocation of the sink like any other — timed, bounded
     /// by the component invocation timeout, and recorded — but it carries no
     /// element, so it has no element span.
     ///
     /// # COLD PATH — once per flow.
-    async fn complete_sinks(&mut self) -> Option<CancellationReason> {
+    async fn complete_sinks(&mut self) {
         let timeout = self.timeouts.component_invocation_timeout;
-        let mut first_failure = None;
 
         for stage_idx in self.topology.topological_order() {
             if self.topology.stages[stage_idx].role != ComponentRole::Sink {
@@ -667,11 +705,10 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                     error = %flow_err,
                     "sink failed to complete its stream"
                 );
-                first_failure.get_or_insert_with(|| cancellation_reason(&flow_err, component_id));
+                self.cancellation
+                    .escalate(cancellation_reason(&flow_err, component_id));
             }
         }
-
-        first_failure
     }
 
     /// Run every component's `lifecycle.teardown`, in reverse topological
@@ -1310,7 +1347,10 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     ///
     /// A paused sink is waited for, within the same bound: it has asked for
     /// time, not to lose what is queued for it.
-    async fn drain_queues(&mut self) {
+    ///
+    /// Returns how many elements were still queued when time ran out, and have
+    /// been discarded.
+    async fn drain_queues(&mut self) -> usize {
         let drain_deadline = tokio::time::Instant::now() + self.timeouts.drain_timeout;
 
         while tokio::time::Instant::now() < drain_deadline {
@@ -1365,8 +1405,10 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         }
 
         // Force-drain any remaining elements (discard).
+        let mut discarded = 0;
         for stream in &mut self.streams {
             let remaining = stream.queue.drain_all();
+            discarded += remaining.len();
             if !remaining.is_empty() {
                 warn!(
                     flow_id = %self.flow_id,
@@ -1376,15 +1418,28 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                 );
             }
         }
+        discarded
     }
 
-    /// Emit a flow state change event.
-    fn emit_state_change(&self, old: FlowState, new: FlowState) {
+    /// Enter `next`, emitting the change as an event and publishing it to the
+    /// flow's handle.
+    ///
+    /// A terminal state is not published to the handle: `run` is about to
+    /// return it, along with how long the flow ran. Publishing it here would
+    /// let a caller see the flow as over while that account of it was still
+    /// missing.
+    ///
+    /// # COLD PATH — three times per flow.
+    fn enter_state(&mut self, next: FlowState) {
+        let previous = std::mem::replace(&mut self.state, next);
         let _ = self.event_tx.try_send(ReactorEvent::FlowStateChanged {
             flow_id: self.flow_id,
-            old_state: old,
-            new_state: new,
+            old_state: previous,
+            new_state: next,
         });
+        if !next.is_terminal() {
+            self.live_state.send_replace(next);
+        }
     }
 }
 
@@ -3621,6 +3676,8 @@ mod tests {
     /// Waiting for a paused sink while the flow drains is bounded by the
     /// drain timeout, like any other part of draining: a sink pausing for
     /// longer than that loses what was queued for it, and the flow still ends.
+    /// It ends failed, saying how much was lost; it used to end `Cancelled`,
+    /// as though everything had been delivered.
     #[tokio::test(start_paused = true)]
     async fn a_pause_longer_than_the_drain_timeout_does_not_keep_the_flow_alive() {
         let invoker = Arc::new(TestInvoker::new(PLENTY).pausing(2, |accepted| accepted == 0));
@@ -3632,7 +3689,7 @@ mod tests {
             stopper.cancel(CancellationReason::OperatorRequest);
         });
 
-        let (state, _, _) = run_to_end_with_capacity(
+        let (state, reason, _) = run_to_end_with_capacity(
             67,
             source_to_sink(),
             4,
@@ -3646,8 +3703,25 @@ mod tests {
         .await;
         stop.await.unwrap();
 
-        assert_eq!(state, FlowState::Cancelled);
+        // The queue behind the pause was full, and all of it was discarded.
+        assert_eq!(state, FlowState::Failed);
+        assert_eq!(
+            reason,
+            Some(CancellationReason::DrainTimeout {
+                timeout: 100 * MS,
+                discarded: 4,
+            })
+        );
         assert_eq!(invoker.elements_delivered_to(2), vec![0]);
+        // The sink still flushes the element it did receive.
+        assert_eq!(
+            invoker.lifecycle(),
+            vec![
+                Call::Complete(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(2)),
+                Call::Teardown(ComponentId::new(1)),
+            ]
+        );
         let elapsed = started.elapsed();
         assert!(
             elapsed >= 110 * MS && elapsed < 200 * MS,

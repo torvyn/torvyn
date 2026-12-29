@@ -104,6 +104,15 @@ pub enum CliError {
     /// already carries `success: false` and a `failure` object, and printing a
     /// second document would leave a consumer with two JSON values on stdout.
     AlreadyReported,
+    /// A signal stopped the command.
+    Interrupted {
+        /// The signal.
+        signal: torvyn_host::ShutdownSignal,
+        /// What was left undone, when something was. `None` when the command
+        /// stopped in good order and has reported what it did, and this error
+        /// exists only to set the exit code.
+        unfinished: Option<String>,
+    },
 }
 
 impl CliError {
@@ -112,6 +121,9 @@ impl CliError {
     /// - Returns 1 for command failures (validation, runtime, packaging).
     /// - Returns 2 for usage errors (bad config, missing files).
     /// - Returns 3 for environment errors (missing tools).
+    /// - Returns 128 plus the signal's number for a command a signal stopped:
+    ///   130 for Ctrl+C. It is what a shell reports for a process the signal
+    ///   ended.
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::Config { .. } => 2,
@@ -125,6 +137,7 @@ impl CliError {
             Self::Internal { .. } => 1,
             Self::NotImplemented { .. } => 1,
             Self::AlreadyReported => 1,
+            Self::Interrupted { signal, .. } => 128 + signal.number(),
         }
     }
 
@@ -133,7 +146,14 @@ impl CliError {
     /// COLD PATH — called at most once per invocation.
     pub fn render(&self, ctx: &OutputContext) {
         use crate::cli::OutputFormat;
-        if matches!(self, Self::AlreadyReported) {
+        if matches!(
+            self,
+            Self::AlreadyReported
+                | Self::Interrupted {
+                    unfinished: None,
+                    ..
+                }
+        ) {
             return;
         }
         match ctx.format {
@@ -224,6 +244,12 @@ impl CliError {
                 "error": true,
                 "category": "already_reported",
             }),
+            Self::Interrupted { signal, unfinished } => serde_json::json!({
+                "error": true,
+                "category": "interrupted",
+                "signal": signal.to_string(),
+                "detail": unfinished,
+            }),
         }
     }
 }
@@ -282,5 +308,39 @@ impl From<std::io::Error> for CliError {
             detail: err.to_string(),
             path: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torvyn_host::ShutdownSignal;
+
+    /// The code a shell gives a process the signal ended, which is the one
+    /// the CLI reference documents for Ctrl+C.
+    #[test]
+    fn a_command_stopped_by_a_signal_exits_as_a_shell_would_report_it() {
+        for (signal, code) in [
+            (ShutdownSignal::Interrupt, 130),
+            (ShutdownSignal::Terminate, 143),
+        ] {
+            for unfinished in [None, Some("the flow had not drained".to_owned())] {
+                let error = CliError::Interrupted { signal, unfinished };
+                assert_eq!(error.exit_code(), code, "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_interruption_in_json_names_the_signal_and_what_was_left_undone() {
+        let error = CliError::Interrupted {
+            signal: ShutdownSignal::Terminate,
+            unfinished: Some("the flow had not drained".into()),
+        };
+        let json = error.to_json_value();
+        assert_eq!(json["error"], true);
+        assert_eq!(json["category"], "interrupted");
+        assert_eq!(json["signal"], "SIGTERM");
+        assert_eq!(json["detail"], "the flow had not drained");
     }
 }
