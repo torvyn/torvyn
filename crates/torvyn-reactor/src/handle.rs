@@ -60,6 +60,8 @@ impl ReactorHandle {
     ///
     /// # Errors
     /// - [`FlowCreationError::InvalidTopology`] if the topology is invalid.
+    /// - [`FlowCreationError::QueueTooLarge`] if there is not the memory for one
+    ///   of its queues.
     /// - [`FlowCreationError::ReactorShuttingDown`] if the reactor is shutting down.
     pub async fn create_flow(&self, config: FlowConfig) -> Result<FlowId, FlowCreationError> {
         let (tx, rx) = oneshot::channel();
@@ -90,6 +92,8 @@ impl ReactorHandle {
     /// # Errors
     /// - [`FlowCreationError::InvalidTopology`] if validation fails or the
     ///   instance count does not match the stage count.
+    /// - [`FlowCreationError::QueueTooLarge`] if there is not the memory for one
+    ///   of the flow's queues.
     /// - [`FlowCreationError::ReactorShuttingDown`] if the reactor is shutting down.
     /// - [`FlowCreationError::Internal`] if the coordinator has been dropped.
     pub async fn spawn_flow(

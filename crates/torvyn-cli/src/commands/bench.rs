@@ -129,6 +129,9 @@ pub struct ResourceReport {
 pub struct SchedulingReport {
     /// Times backpressure activated, on any stream, in the window.
     pub backpressure_events: u64,
+    /// Elements full queues discarded, on any stream, in the window. Under a
+    /// fan-out, one element dropped by two branches counts twice.
+    pub elements_dropped: u64,
     /// Each stream connection's queue, in topology edge order.
     pub queues: Vec<QueueBenchRow>,
 }
@@ -146,8 +149,15 @@ pub struct QueueBenchRow {
     /// How many elements the queue holds. `None` if the host has no record
     /// of the stream.
     pub capacity: Option<u64>,
-    /// Times backpressure activated on this stream in the window.
+    /// What the queue does with an element produced while it is full, as the
+    /// manifest names it. `None` if the host has no record of the stream.
+    pub backpressure_policy: Option<&'static str>,
+    /// Times backpressure activated on this stream in the window. Only a
+    /// queue that blocks its producer applies any.
     pub backpressure_events: u64,
+    /// Elements the queue discarded in the window. Only a queue that drops
+    /// has any.
+    pub elements_dropped: u64,
 }
 
 impl HumanRenderable for BenchReport {
@@ -217,6 +227,15 @@ impl HumanRenderable for BenchReport {
             "Backpressure events",
             &format!("{}", self.scheduling.backpressure_events),
         );
+        // Only a queue that is configured to drop does, so for most flows the
+        // line would only ever say zero.
+        if self.scheduling.elements_dropped > 0 {
+            terminal::print_kv(
+                ctx,
+                "Elements dropped",
+                &super::run::dropped_by_full_queues(self.scheduling.elements_dropped),
+            );
+        }
 
         if !self.scheduling.queues.is_empty() {
             terminal::print_header(ctx, "Queue Peaks (whole run)");
@@ -648,7 +667,9 @@ fn build_bench_report(
                 to,
                 peak: s.queue_depth_peak,
                 capacity: stream.map(|stream| stream.capacity as u64),
+                backpressure_policy: stream.map(|stream| stream.policy.name()),
                 backpressure_events: s.backpressure_events,
+                elements_dropped: s.elements_dropped,
             }
         })
         .collect();
@@ -678,6 +699,7 @@ fn build_bench_report(
         },
         scheduling: SchedulingReport {
             backpressure_events: metrics.streams.iter().map(|s| s.backpressure_events).sum(),
+            elements_dropped: metrics.elements_dropped(),
             queues,
         },
         completion_note: None,
@@ -713,6 +735,7 @@ fn empty_bench_report(flow_name: String, warmup_secs: f64, measurement_secs: f64
         },
         scheduling: SchedulingReport {
             backpressure_events: 0,
+            elements_dropped: 0,
             queues: vec![],
         },
         completion_note: None,
@@ -792,7 +815,7 @@ fn unsupported_option(args: &BenchArgs) -> Option<CliError> {
 mod tests {
     use super::*;
     use torvyn_observability::metrics::{ComponentMetricsSnapshot, StreamMetricsSnapshot};
-    use torvyn_types::{ComponentId, ComponentRole, FlowId, StreamId};
+    use torvyn_types::{BackpressurePolicy, ComponentId, ComponentRole, FlowId, StreamId};
 
     /// A `measured` snapshot (a delta) with distinctive values in every field
     /// the report maps.
@@ -810,9 +833,10 @@ mod tests {
             memory_peak: 0,
             processing_time_histogram: Default::default(),
         };
-        let stream = |id: u64, bp: u64, peak: u64| StreamMetricsSnapshot {
+        let stream = |id: u64, bp: u64, dropped: u64, peak: u64| StreamMetricsSnapshot {
             stream_id: StreamId::new(id),
             elements: 100,
+            elements_dropped: dropped,
             queue_depth: 0,
             queue_depth_peak: peak,
             backpressure_events: bp,
@@ -834,7 +858,7 @@ mod tests {
             latency_max_ns: 6_000,
             latency_mean_ns: 1_500.0,
             components: vec![component(1, 500, 1_500), component(2, 700, 1_700)],
-            streams: vec![stream(0, 3, 10), stream(1, 2, 20)],
+            streams: vec![stream(0, 3, 0, 10), stream(1, 2, 45, 20)],
             latency_histogram: Default::default(),
         }
     }
@@ -861,12 +885,14 @@ mod tests {
                 from: "source".into(),
                 to: "sink".into(),
                 capacity: 64,
+                policy: BackpressurePolicy::BlockProducer,
             },
             FlowStream {
                 stream_id: StreamId::new(1),
                 from: "source".into(),
                 to: "audit".into(),
                 capacity: 8,
+                policy: BackpressurePolicy::DropOldest,
             },
         ]
     }
@@ -922,10 +948,11 @@ mod tests {
         assert_eq!(report.resources.pool_reuse_pct, Some(90.0));
         assert_eq!(report.resources.total_copies, 800);
 
-        // Scheduling: backpressure summed; each queue named, with its own
-        // capacity rather than a constant.
+        // Scheduling: backpressure and drops summed; each queue named, with
+        // its own capacity rather than a constant.
         assert_eq!(report.scheduling.backpressure_events, 5); // 3 + 2
-        let queues: Vec<(&str, &str, u64, Option<u64>, u64)> = report
+        assert_eq!(report.scheduling.elements_dropped, 45); // 0 + 45
+        let queues: Vec<_> = report
             .scheduling
             .queues
             .iter()
@@ -935,15 +962,17 @@ mod tests {
                     q.to.as_str(),
                     q.peak,
                     q.capacity,
+                    q.backpressure_policy,
                     q.backpressure_events,
+                    q.elements_dropped,
                 )
             })
             .collect();
         assert_eq!(
             queues,
             [
-                ("source", "sink", 10, Some(64), 3),
-                ("source", "audit", 20, Some(8), 2),
+                ("source", "sink", 10, Some(64), Some("block-producer"), 3, 0),
+                ("source", "audit", 20, Some(8), Some("drop-oldest"), 2, 45),
             ]
         );
     }
@@ -990,6 +1019,7 @@ mod tests {
         assert_eq!(report.scheduling.queues[1].from, "stream 1");
         // Without a record of the stream its capacity is unknown, not 64.
         assert_eq!(report.scheduling.queues[1].capacity, None);
+        assert_eq!(report.scheduling.queues[1].backpressure_policy, None);
     }
 
     #[test]

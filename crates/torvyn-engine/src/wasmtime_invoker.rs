@@ -514,6 +514,37 @@ impl ComponentInvoker for WasmtimeInvoker {
             })
     }
 
+    /// Release one hold on an emitted buffer, as the host.
+    ///
+    /// What `reclaim_input_element` does for an element a consumer was
+    /// given. A discarded element was never lowered into any consumer's
+    /// store, so there is no resource-table entry to delete first.
+    ///
+    /// # HOT PATH — once per element a full queue discards.
+    fn release_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        let component_id = producer.component_id();
+        let ComponentInstanceInner::Wasmtime(state) = &producer.inner else {
+            return Err(ProcessError::Internal(
+                "WasmtimeInvoker called with non-Wasmtime instance".into(),
+            ));
+        };
+        state
+            .store
+            .data()
+            .resources
+            .release(payload, OwnerId::Host)
+            .map_err(|e| {
+                ProcessError::Internal(format!(
+                    "Component {component_id}: could not release an output that was \
+                     discarded: {e}"
+                ))
+            })
+    }
+
     /// # COLD PATH
     async fn invoke_init(
         &self,

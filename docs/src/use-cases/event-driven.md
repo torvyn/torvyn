@@ -14,7 +14,7 @@ Torvyn replaces heavyweight inter-service boundaries with lightweight, contract-
 
 **Typed contracts eliminate schema drift.** WIT contracts define the exact types, fields, and ownership semantics of every event crossing a component boundary. The `torvyn link` command validates compatibility between stages before deployment. Interface changes that break downstream consumers are caught at link time, not in production.
 
-**Back-pressure prevents cascade failures.** When a downstream stage slows down (a delivery endpoint is temporarily unavailable, an enrichment service is under load), back-pressure propagates upstream through the demand model. Queues are bounded. Configurable overflow policies (block, drop-oldest, drop-newest, error, rate-limit) let you define the right behavior for each stage.
+**Back-pressure prevents cascade failures.** When a downstream stage slows down (a delivery endpoint is temporarily unavailable, an enrichment service is under load), back-pressure propagates upstream through the demand model. Queues are bounded. Configurable [queue policies](../concepts/backpressure.md#when-a-queue-is-full) (`block-producer`, `drop-oldest`, `drop-newest`, `error`) let you define the right behavior for each stream.
 
 **Routing and filtering are first-class.** Torvyn's contract packages include dedicated filter and router interfaces. Filters make accept/reject decisions without allocating new buffers — they inspect metadata and return a boolean. Routers direct events to named output ports for fan-out topologies. Both are observable and type-safe.
 

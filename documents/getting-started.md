@@ -1144,7 +1144,7 @@ sequenceDiagram
 
 ### Configuration
 
-Queue depth and watermarks are configured in the flow definition:
+Queue depth is configured in the flow definition:
 
 ```toml
 [flow.main]
@@ -1152,6 +1152,8 @@ default_queue_depth = 16    # Bounded queue capacity
 ```
 
 The high watermark (100% of capacity) triggers `BackpressureSignal::Pause`. The low watermark (50% of capacity) triggers `BackpressureSignal::Ready`.
+
+Holding the source back is the default. A queue can be told to drop elements, or to fail the flow, instead: see [When a Queue Is Full](../docs/src/concepts/backpressure.md#when-a-queue-is-full).
 
 ### Respecting backpressure in a source
 

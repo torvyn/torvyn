@@ -270,6 +270,36 @@ pub trait ComponentInvoker: Send + Sync + 'static {
         consumers: NonZeroU32,
     ) -> Result<(), ProcessError>;
 
+    /// Release a payload that no consumer will be given.
+    ///
+    /// A consumer releases its input when its call returns. An element that a
+    /// full queue discards never reaches a consumer, so the reactor calls this
+    /// in its place: once per stream that discards the element, and at most
+    /// once per hold [`share_payload`](Self::share_payload) recorded, so that
+    /// a buffer other branches have yet to read outlives the one that
+    /// discarded it.
+    ///
+    /// `producer` is the instance that emitted `payload`.
+    ///
+    /// There is deliberately no default. An implementation that forgot this
+    /// would compile, deliver every element correctly, and hold the buffer of
+    /// every discarded one until the flow ended — for a flow that never does,
+    /// without bound. A wrapping invoker that did not forward it would do the
+    /// same. A backend whose buffers are not released by their consumers has
+    /// nothing to do and returns `Ok(())`.
+    ///
+    /// # HOT PATH — called once per discarded element, and a stream whose
+    /// consumer has fallen behind can discard every element it is sent.
+    ///
+    /// # Errors
+    /// Returns an error if the payload could not be released, which means the
+    /// reactor's account of who holds it is wrong: the reactor fails the flow.
+    fn release_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+    ) -> Result<(), ProcessError>;
+
     /// Invoke a component's `lifecycle.init` function.
     ///
     /// Called once per component during pipeline startup.
@@ -389,6 +419,14 @@ impl<I: ComponentInvoker> ComponentInvoker for std::sync::Arc<I> {
         (**self).share_payload(producer, payload, consumers)
     }
 
+    fn release_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        (**self).release_payload(producer, payload)
+    }
+
     async fn invoke_init(
         &self,
         instance: &mut ComponentInstance,
@@ -450,6 +488,7 @@ mod tests {
             pushes: std::sync::atomic::AtomicU64,
             completes: std::sync::Mutex<Vec<ComponentId>>,
             shares: std::sync::Mutex<Vec<(BufferHandle, u32)>>,
+            releases: std::sync::Mutex<Vec<BufferHandle>>,
             inits: std::sync::atomic::AtomicU64,
             teardowns: std::sync::atomic::AtomicU64,
         }
@@ -462,6 +501,7 @@ mod tests {
                     pushes: std::sync::atomic::AtomicU64::new(0),
                     completes: std::sync::Mutex::new(Vec::new()),
                     shares: std::sync::Mutex::new(Vec::new()),
+                    releases: std::sync::Mutex::new(Vec::new()),
                     inits: std::sync::atomic::AtomicU64::new(0),
                     teardowns: std::sync::atomic::AtomicU64::new(0),
                 }
@@ -525,6 +565,15 @@ mod tests {
                     .expect("test mutex")
                     .push((payload, consumers.get()));
                 Ok(())
+            }
+
+            fn release_payload(
+                &self,
+                _producer: &ComponentInstance,
+                payload: BufferHandle,
+            ) -> Result<(), ProcessError> {
+                self.releases.lock().expect("test mutex").push(payload);
+                Err(ProcessError::Internal("not held".into()))
             }
 
             async fn invoke_init(
@@ -617,6 +666,12 @@ mod tests {
                     NonZeroU32::new(3).expect("three consumers"),
                 )
                 .expect("the counting invoker never fails to share");
+            let discarded = torvyn_types::BufferHandle::new(torvyn_types::ResourceId::new(9, 1));
+            assert_eq!(
+                invoker_via_arc.release_payload(&instance, discarded),
+                Err(ProcessError::Internal("not held".into())),
+                "the inner invoker's error must come back through the Arc"
+            );
             let _ = invoker_via_arc
                 .invoke_init(&mut instance, ComponentId::new(1), "{}")
                 .await;
@@ -640,6 +695,11 @@ mod tests {
                 *inner.shares.lock().expect("test mutex"),
                 vec![(shared, 3)],
                 "share_payload must reach the inner invoker with its arguments intact"
+            );
+            assert_eq!(
+                *inner.releases.lock().expect("test mutex"),
+                vec![discarded],
+                "release_payload must reach the inner invoker with its payload"
             );
             assert_eq!(inner.inits.load(std::sync::atomic::Ordering::Relaxed), 1);
             assert_eq!(

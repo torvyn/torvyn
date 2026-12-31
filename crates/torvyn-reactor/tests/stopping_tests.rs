@@ -157,6 +157,14 @@ impl ComponentInvoker for Stage {
         Ok(())
     }
 
+    fn release_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        Ok(())
+    }
+
     async fn invoke_init(
         &self,
         _instance: &mut ComponentInstance,

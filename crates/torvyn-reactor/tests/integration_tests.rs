@@ -23,6 +23,7 @@ use torvyn_resources::{DefaultResourceManager, OwnerId};
 use torvyn_reactor::cancellation::CancellationReason;
 use torvyn_reactor::config::{FlowConfig, StreamConfig};
 use torvyn_reactor::coordinator::ReactorCoordinator;
+use torvyn_reactor::error::FlowCreationError;
 use torvyn_reactor::events::{ReactorCommand, ReactorEvent};
 use torvyn_reactor::flow_driver::FlowDriver;
 use torvyn_reactor::handle::ReactorHandle;
@@ -133,6 +134,15 @@ impl ComponentInvoker for TestInvoker {
         _producer: &ComponentInstance,
         _payload: BufferHandle,
         _consumers: std::num::NonZeroU32,
+    ) -> Result<(), ProcessError> {
+        Ok(())
+    }
+
+    /// Nor is there anything to release.
+    fn release_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
     ) -> Result<(), ProcessError> {
         Ok(())
     }
@@ -642,6 +652,105 @@ async fn test_coordinator_shutdown_drains_flows() {
     // Coordinator should stop after shutdown + handle drop.
     drop(handle);
     let _ = tokio::time::timeout(Duration::from_secs(2), coord_handle).await;
+}
+
+/// How much a queue holds comes from a manifest, so a queue that cannot be
+/// built is a flow refused, not a fault. It was a panic, on the task that
+/// every flow depends on: the reactor was gone, and said only "coordinator
+/// dropped".
+#[tokio::test]
+async fn a_flow_whose_queue_cannot_be_built_is_refused_and_the_reactor_lives_on() {
+    use torvyn_engine::mock::MockEngine;
+    use torvyn_engine::WasmEngine;
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ReactorCommand>(64);
+    let (event_tx, _event_rx) = mpsc::channel::<ReactorEvent>(64);
+    let coordinator = ReactorCoordinator::new(
+        cmd_rx,
+        event_tx,
+        Arc::new(TestInvoker::new(3)),
+        Arc::new(NoopEventSink),
+        Arc::new(DefaultResourceManager::new_for_testing()),
+    );
+    let _coordinator = tokio::spawn(coordinator.run());
+    let handle = ReactorHandle::new(cmd_tx);
+
+    let config = |own: Option<usize>, default: usize| {
+        let mut topology = FlowTopology {
+            stages: vec![source(1), sink(2)],
+            connections: vec![conn(0, 1)],
+        };
+        topology.connections[0].config.capacity = own;
+        FlowConfig {
+            default_queue_capacity: default,
+            ..FlowConfig::default_with_topology(topology)
+        }
+    };
+    let instances = || async {
+        let engine = MockEngine::new();
+        let mut instances = Vec::new();
+        for id in [1, 2] {
+            let compiled = engine.compile_component(b"test").expect("compile");
+            instances.push(
+                engine
+                    .instantiate(
+                        &compiled,
+                        MockEngine::mock_imports(),
+                        ComponentId::new(id),
+                        &torvyn_engine::WasiConfiguration::deny_all(),
+                        &torvyn_engine::ComponentLimits::inherit(),
+                    )
+                    .await
+                    .expect("instantiate"),
+            );
+        }
+        instances
+    };
+
+    // Whether the stream asks for it or inherits it from the flow.
+    for (own, default) in [(Some(usize::MAX), 64), (None, usize::MAX)] {
+        for refused in [
+            handle.create_flow(config(own, default)).await,
+            handle
+                .spawn_flow(config(own, default), instances().await)
+                .await,
+        ] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(FlowCreationError::QueueTooLarge {
+                        capacity: usize::MAX,
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+    let nothing = handle
+        .spawn_flow(config(Some(0), 64), instances().await)
+        .await;
+    assert!(
+        matches!(&nothing, Err(FlowCreationError::InvalidTopology(why)) if why.contains("no elements")),
+        "{nothing:?}"
+    );
+
+    // None of them is on the books, and the next flow runs as ever.
+    assert!(handle.list_flows().await.is_empty());
+    let flow = handle
+        .spawn_flow(config(Some(2), 64), instances().await)
+        .await
+        .expect("a flow with a queue that fits");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let outcome = handle.flow_outcome(flow).await.expect("outcome");
+        if outcome.state.is_terminal() {
+            assert_eq!(outcome.state, FlowState::Completed);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the flow never ended");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 /// The coordinator reclaims a terminal flow's component resources on reap.

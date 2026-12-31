@@ -339,7 +339,9 @@ For comparison, change the sink's `pause` to `ready` and rebuild: the queue then
 
 ## Commentary
 
-Backpressure is not optional in Torvyn. Every queue between two stages is bounded, and the runtime stops scheduling a stage whose output queue is full, so a fast producer cannot grow memory without limit. A sink takes part through the answer it gives each `push`: `pause` tells the runtime it needs a moment, and the queues absorb the difference until the backpressure reaches the source.
+Backpressure is Torvyn's default. Every queue between two stages is bounded, and the runtime stops scheduling a stage whose output queue is full, so a fast producer cannot grow memory without limit. A sink takes part through the answer it gives each `push`: `pause` tells the runtime it needs a moment, and the queues absorb the difference until the backpressure reaches the source.
+
+What a full queue does is up to the manifest. Add `backpressure = { backpressure_policy = "drop-oldest" }` to the edge, and the source is never paused: it runs to the end while the sink flushes, the queue keeps the newest 16 elements, and the summary says how many were dropped. No rebuild is needed; see [When a Queue Is Full](../concepts/backpressure.md#when-a-queue-is-full).
 
 The `notify-backpressure` callback on the source interface gives a source the opportunity to respond to flow control. The runtime handles the mechanics; the component decides the policy.
 

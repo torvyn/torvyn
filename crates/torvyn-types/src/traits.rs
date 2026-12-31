@@ -57,6 +57,26 @@ pub trait EventSink: Send + Sync + 'static {
         queue_depth_after: u32,
     );
 
+    /// Record that a full stream queue discarded an element.
+    ///
+    /// Called by the reactor once per element per stream that discards it,
+    /// under a [`BackpressurePolicy`] that drops: the element that had waited
+    /// longest, for [`DropOldest`], or the one just produced, for
+    /// [`DropNewest`]. `element_sequence` is the discarded element's.
+    ///
+    /// This is lost data the manifest asked to lose, and nothing else reports
+    /// it. The default is a no-op.
+    ///
+    /// # HOT PATH — must be non-blocking, allocation-free. A stream whose
+    /// consumer has fallen behind can discard every element it is sent.
+    ///
+    /// [`BackpressurePolicy`]: crate::BackpressurePolicy
+    /// [`DropOldest`]: crate::BackpressurePolicy::DropOldest
+    /// [`DropNewest`]: crate::BackpressurePolicy::DropNewest
+    fn record_element_dropped(&self, flow_id: FlowId, stream_id: StreamId, element_sequence: u64) {
+        let _ = (flow_id, stream_id, element_sequence);
+    }
+
     /// Record a backpressure state change.
     ///
     /// Called by the reactor when backpressure activates or deactivates.
@@ -239,6 +259,11 @@ impl<E: EventSink> EventSink for Arc<E> {
         queue_depth_after: u32,
     ) {
         (**self).record_element_transfer(flow_id, stream_id, element_sequence, queue_depth_after);
+    }
+
+    #[inline]
+    fn record_element_dropped(&self, flow_id: FlowId, stream_id: StreamId, element_sequence: u64) {
+        (**self).record_element_dropped(flow_id, stream_id, element_sequence);
     }
 
     #[inline]
@@ -481,6 +506,12 @@ mod tests {
     }
 
     #[test]
+    fn test_noop_event_sink_record_element_dropped_default_does_not_panic() {
+        let sink = NoopEventSink;
+        sink.record_element_dropped(FlowId::new(1), StreamId::new(0), 9);
+    }
+
+    #[test]
     fn test_noop_event_sink_on_flow_start_default_does_not_panic() {
         let sink = NoopEventSink;
         sink.on_flow_start(
@@ -498,6 +529,7 @@ mod tests {
         invocations: std::sync::atomic::AtomicU64,
         elements_entered: std::sync::atomic::AtomicU64,
         latencies_ns: std::sync::atomic::AtomicU64,
+        dropped: std::sync::Mutex<Vec<(FlowId, StreamId, u64)>>,
         registered_components: std::sync::atomic::AtomicU64,
         registered_streams: std::sync::atomic::AtomicU64,
     }
@@ -522,6 +554,18 @@ mod tests {
             _element_sequence: u64,
             _queue_depth_after: u32,
         ) {
+        }
+
+        fn record_element_dropped(
+            &self,
+            flow_id: FlowId,
+            stream_id: StreamId,
+            element_sequence: u64,
+        ) {
+            self.dropped
+                .lock()
+                .expect("test mutex")
+                .push((flow_id, stream_id, element_sequence));
         }
 
         fn record_backpressure(
@@ -613,10 +657,15 @@ mod tests {
         EventSink::record_element_entered(&sink, FlowId::new(7));
         EventSink::record_flow_latency(&sink, FlowId::new(7), 400);
         EventSink::record_flow_latency(&sink, FlowId::new(7), 600);
+        EventSink::record_element_dropped(&sink, FlowId::new(7), StreamId::new(1), 42);
 
         assert_eq!(sink.invocations.load(Ordering::Relaxed), 2);
         assert_eq!(sink.elements_entered.load(Ordering::Relaxed), 3);
         assert_eq!(sink.latencies_ns.load(Ordering::Relaxed), 1_000);
+        assert_eq!(
+            *sink.dropped.lock().expect("test mutex"),
+            [(FlowId::new(7), StreamId::new(1), 42)]
+        );
         assert_eq!(sink.registered_components.load(Ordering::Relaxed), 3);
         assert_eq!(sink.registered_streams.load(Ordering::Relaxed), 2);
         assert_eq!(EventSink::level(&sink), ObservabilityLevel::Production);

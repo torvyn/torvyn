@@ -8,9 +8,11 @@
 //! from several (fan-in):
 //!
 //! - **Fan-out.** A stage's output is delivered to every stream it feeds, so
-//!   it may run only when every one of those streams can accept an element.
-//!   This is Doc 04 §4.3's `MinAcrossAll` demand: the producer runs at the
-//!   pace of its slowest branch, and no branch's queue is ever overrun.
+//!   it may run only when none of those streams holds it back. This is Doc 04
+//!   §4.3's `MinAcrossAll` demand: the producer runs at the pace of its
+//!   slowest branch, and no branch's queue is ever overrun. Only a stream that
+//!   blocks its producer can hold it back; one whose policy is to drop, or to
+//!   fail the flow, deals with a full queue when an element arrives.
 //! - **Fan-in.** A stage reading several streams takes from them in rotation,
 //!   and sources competing for the same scheduling slot are pulled in
 //!   rotation too. Without rotation the first ready input would always win,
@@ -237,7 +239,8 @@ impl DemandDrivenPolicy {
         self.paused[stage]
     }
 
-    /// Whether a stage feeding `outputs` may emit an element now.
+    /// Whether a stage feeding `outputs` may emit an element now: whether it
+    /// has any, and none of them holds it back.
     ///
     /// # HOT PATH
     #[inline]
@@ -584,6 +587,42 @@ mod tests {
         streams[0].demand = 64;
         assert!(streams[1].backpressure.try_activate());
         assert_eq!(policy.next_ready_stage(&topo, &streams, &index), None);
+    }
+
+    /// A branch that does not block its producer never holds it back, however
+    /// full its queue. One that does still does, whatever the others are.
+    #[test]
+    fn only_a_branch_that_blocks_holds_a_fanned_out_source_back() {
+        use torvyn_types::BackpressurePolicy;
+
+        let topo = FlowTopology {
+            stages: vec![source(1), sink(2), sink(3)],
+            connections: vec![connect(0, 1), connect(0, 2)],
+        };
+        for policy_of_full in BackpressurePolicy::ALL {
+            let mut streams = make_streams_for_linear(&topo);
+            streams[0].backpressure_policy = policy_of_full;
+            fill(&mut streams[0]);
+            streams[0].demand = 0;
+            let index = StreamIndex::build(&topo, &streams);
+            let mut policy = DemandDrivenPolicy::new(&topo);
+            // The sink that has fallen behind is paused, so it cannot run.
+            policy.pause(1);
+
+            let chosen = policy
+                .next_ready_stage(&topo, &streams, &index)
+                .map(|exec| exec.stage_index);
+            let expected = (policy_of_full != BackpressurePolicy::BlockProducer).then_some(0);
+            assert_eq!(chosen, expected, "{policy_of_full:?}");
+
+            // Let the other branch block, and it is held back again.
+            streams[1].demand = 0;
+            assert_eq!(
+                policy.next_ready_stage(&topo, &streams, &index),
+                None,
+                "{policy_of_full:?}"
+            );
+        }
     }
 
     #[test]

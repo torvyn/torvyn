@@ -128,7 +128,13 @@ impl fmt::Display for BackpressureSignal {
 
 /// Policy governing what happens when a stream queue is full.
 ///
-/// Configured per-stream or per-flow. The reactor enforces the chosen policy.
+/// Configured for the runtime, a flow, or a single stream, the narrowest
+/// winning. The reactor enforces the chosen policy.
+///
+/// Only [`BlockProducer`](Self::BlockProducer) is backpressure: it holds the
+/// producer back until the consumer catches up. Under the other three the
+/// producer runs on, and what does not fit in the queue is discarded or fails
+/// the flow.
 ///
 /// # Examples
 /// ```
@@ -136,6 +142,10 @@ impl fmt::Display for BackpressureSignal {
 ///
 /// let policy = BackpressurePolicy::BlockProducer;
 /// assert_eq!(format!("{}", policy), "BlockProducer");
+///
+/// // The name a manifest gives it.
+/// assert_eq!(policy.name(), "block-producer");
+/// assert_eq!("block-producer".parse(), Ok(policy));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -150,12 +160,46 @@ pub enum BackpressurePolicy {
     /// Drop the newest element (the one being produced) when the queue is full.
     /// The producer continues without blocking; the new element is discarded.
     DropNewest,
-    /// Return an error to the producer when the queue is full.
-    /// The producer must handle the error (retry, skip, or fail).
+    /// Fail the flow when an element is produced for a queue that is full.
+    /// For pipelines in which falling behind is itself the fault.
     Error,
 }
 
 impl BackpressurePolicy {
+    /// Every policy, the default first.
+    pub const ALL: [Self; 4] = [
+        Self::BlockProducer,
+        Self::DropOldest,
+        Self::DropNewest,
+        Self::Error,
+    ];
+
+    /// The name this policy goes by in a manifest, which its [`FromStr`]
+    /// implementation reads.
+    ///
+    /// [`FromStr`]: std::str::FromStr
+    ///
+    /// # COLD PATH — configuration and reporting.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            BackpressurePolicy::BlockProducer => "block-producer",
+            BackpressurePolicy::DropOldest => "drop-oldest",
+            BackpressurePolicy::DropNewest => "drop-newest",
+            BackpressurePolicy::Error => "error",
+        }
+    }
+
+    /// Returns `true` if a full queue holds its producer back until the
+    /// consumer has made room.
+    ///
+    /// # HOT PATH — checked per scheduling decision.
+    #[inline]
+    #[must_use]
+    pub const fn blocks_producer(&self) -> bool {
+        matches!(self, BackpressurePolicy::BlockProducer)
+    }
+
     /// Returns `true` if this policy can cause data loss.
     ///
     /// # COLD PATH — called during configuration validation.
@@ -180,6 +224,38 @@ impl fmt::Display for BackpressurePolicy {
         }
     }
 }
+
+impl std::str::FromStr for BackpressurePolicy {
+    type Err = UnknownBackpressurePolicy;
+
+    /// Read a policy by its [`name`](Self::name) in a manifest.
+    ///
+    /// # COLD PATH — configuration.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|policy| policy.name() == name)
+            .ok_or_else(|| UnknownBackpressurePolicy(name.to_owned()))
+    }
+}
+
+/// The error for a name that no [`BackpressurePolicy`] goes by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownBackpressurePolicy(pub String);
+
+impl fmt::Display for UnknownBackpressurePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let known = BackpressurePolicy::ALL.map(|policy| policy.name());
+        write!(
+            f,
+            "unknown backpressure policy {:?}; expected one of: {}",
+            self.0,
+            known.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for UnknownBackpressurePolicy {}
 
 // ---------------------------------------------------------------------------
 // ObservabilityLevel
@@ -394,6 +470,44 @@ mod tests {
         assert!(BackpressurePolicy::DropOldest.may_lose_data());
         assert!(BackpressurePolicy::DropNewest.may_lose_data());
         assert!(!BackpressurePolicy::Error.may_lose_data());
+    }
+
+    /// Only one policy is backpressure; under the rest the producer runs on.
+    #[test]
+    fn test_only_block_producer_holds_the_producer_back() {
+        let holding: Vec<_> = BackpressurePolicy::ALL
+            .into_iter()
+            .filter(BackpressurePolicy::blocks_producer)
+            .collect();
+        assert_eq!(holding, [BackpressurePolicy::BlockProducer]);
+    }
+
+    #[test]
+    fn test_backpressure_policy_is_read_by_the_name_it_goes_by() {
+        for policy in BackpressurePolicy::ALL {
+            assert_eq!(policy.name().parse(), Ok(policy));
+        }
+        assert_eq!(
+            BackpressurePolicy::ALL.map(|policy| policy.name()),
+            ["block-producer", "drop-oldest", "drop-newest", "error"]
+        );
+    }
+
+    /// Neither the variant's name nor a shorthand is a policy: a manifest that
+    /// says `block` is told so, not given whichever policy is nearest.
+    #[test]
+    fn test_an_unknown_backpressure_policy_is_refused_and_named() {
+        for name in ["block", "DropOldest", "drop_oldest", "DROP-OLDEST", ""] {
+            let error = name.parse::<BackpressurePolicy>().unwrap_err();
+            assert_eq!(error, UnknownBackpressurePolicy(name.to_owned()));
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unknown backpressure policy {name:?}; expected one of: \
+                     block-producer, drop-oldest, drop-newest, error"
+                )
+            );
+        }
     }
 
     // --- ObservabilityLevel ---

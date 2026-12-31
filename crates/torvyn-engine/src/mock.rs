@@ -317,6 +317,15 @@ impl ComponentInvoker for MockInvoker {
         Ok(())
     }
 
+    /// Nor is there anything to release: see [`Self::share_payload`].
+    fn release_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        Ok(())
+    }
+
     async fn invoke_init(
         &self,
         instance: &mut ComponentInstance,

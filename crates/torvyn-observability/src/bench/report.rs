@@ -83,6 +83,9 @@ pub struct QueuePressureReport {
     pub peak_depth: u64,
     /// Number of backpressure activation events.
     pub backpressure_events: u64,
+    /// Elements the stream discarded because its queue was full.
+    #[serde(default)]
+    pub elements_dropped: u64,
 }
 
 /// Resource usage statistics.
@@ -169,6 +172,7 @@ pub fn generate_report(
             avg_depth: s.queue_depth as f64,
             peak_depth: s.queue_depth_peak,
             backpressure_events: s.backpressure_events,
+            elements_dropped: s.elements_dropped,
         })
         .collect();
 

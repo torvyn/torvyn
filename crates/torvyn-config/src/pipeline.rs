@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ConfigErrors, ConfigParseError};
-use crate::runtime::{BackpressureConfig, ObservabilityConfig, RuntimeConfig, SecurityConfig};
+use crate::runtime::{
+    BackpressureConfig, BackpressureOverride, ObservabilityConfig, RuntimeConfig, SecurityConfig,
+};
+use torvyn_types::BackpressurePolicy;
 
 // ---------------------------------------------------------------------------
 // EdgeEndpoint
@@ -83,8 +86,23 @@ pub struct EdgeDef {
 
     /// Per-edge backpressure policy override.
     /// Default: uses the flow-level or global default.
+    ///
+    /// A `default_queue_depth` here means what [`queue_depth`] does; an edge
+    /// that sets both to different values is refused.
+    ///
+    /// [`queue_depth`]: Self::queue_depth
     #[serde(default)]
-    pub backpressure: Option<BackpressureConfig>,
+    pub backpressure: Option<BackpressureOverride>,
+}
+
+/// The queue an edge gets once every level that may set it has been
+/// consulted. See [`FlowDef::edge_queue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeQueue {
+    /// How many elements it holds. Never zero.
+    pub depth: usize,
+    /// What happens when it is full.
+    pub policy: BackpressurePolicy,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,8 +225,75 @@ pub struct FlowDef {
     pub default_queue_depth: Option<usize>,
 
     /// Per-flow backpressure config override.
+    ///
+    /// A `default_queue_depth` here means what [`default_queue_depth`] does; a
+    /// flow that sets both to different values is refused.
+    ///
+    /// [`default_queue_depth`]: Self::default_queue_depth
     #[serde(default)]
-    pub backpressure: Option<BackpressureConfig>,
+    pub backpressure: Option<BackpressureOverride>,
+}
+
+impl FlowDef {
+    /// The queue `edge`, an edge of this flow, gets: its depth, and what
+    /// happens when it is full.
+    ///
+    /// Each is taken, separately, from the narrowest level that sets it: the
+    /// edge, then this flow, then `runtime`, the manifest's
+    /// `[runtime.backpressure]`.
+    ///
+    /// # Errors
+    /// Returns what is wrong with the setting that applies, if it is a depth
+    /// of zero or a policy that does not exist. A definition read from a file
+    /// has been checked for both, at every level; one built in code has not.
+    ///
+    /// # Examples
+    /// ```
+    /// use torvyn_config::{BackpressureConfig, FlowDef};
+    /// use torvyn_types::BackpressurePolicy;
+    ///
+    /// let flow: FlowDef = toml::from_str(r#"
+    /// default_queue_depth = 16
+    ///
+    /// [[edges]]
+    /// from = { node = "sensor", port = "output" }
+    /// to = { node = "display", port = "input" }
+    /// backpressure = { backpressure_policy = "drop-oldest" }
+    /// "#).unwrap();
+    ///
+    /// let queue = flow
+    ///     .edge_queue(&flow.edges[0], &BackpressureConfig::default())
+    ///     .unwrap();
+    /// assert_eq!(queue.depth, 16);
+    /// assert_eq!(queue.policy, BackpressurePolicy::DropOldest);
+    /// ```
+    ///
+    /// # COLD PATH — called once per edge when a flow is built.
+    pub fn edge_queue(
+        &self,
+        edge: &EdgeDef,
+        runtime: &BackpressureConfig,
+    ) -> Result<EdgeQueue, String> {
+        let depth_of = |own: Option<usize>, nested: &Option<BackpressureOverride>| {
+            own.or_else(|| nested.as_ref()?.default_queue_depth)
+        };
+        let depth = depth_of(edge.queue_depth, &edge.backpressure)
+            .or_else(|| depth_of(self.default_queue_depth, &self.backpressure))
+            .unwrap_or(runtime.default_queue_depth);
+        if depth == 0 {
+            return Err("a queue depth must be at least 1".to_owned());
+        }
+
+        let policy_of =
+            |nested: &Option<BackpressureOverride>| nested.as_ref()?.backpressure_policy.clone();
+        let policy = policy_of(&edge.backpressure)
+            .or_else(|| policy_of(&self.backpressure))
+            .unwrap_or_else(|| runtime.backpressure_policy.clone())
+            .parse()
+            .map_err(|unknown: torvyn_types::UnknownBackpressurePolicy| unknown.to_string())?;
+
+        Ok(EdgeQueue { depth, policy })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,20 +527,100 @@ fn validate_flow(file: &str, name: &str, flow: &FlowDef, errors: &mut ConfigErro
                 "Remove the self-loop or use different nodes.",
             ));
         }
-        if let Some(qd) = edge.queue_depth {
-            if qd == 0 {
-                errors.push(ConfigParseError::invalid_value(
-                    file,
-                    &format!("{prefix}.edges[{i}].queue_depth"),
-                    "0",
-                    "a positive integer",
-                    "Queue depth must be at least 1.",
-                ));
-            }
+        validate_backpressure_override(
+            file,
+            &format!("{prefix}.edges[{i}]"),
+            ("queue_depth", edge.queue_depth),
+            edge.backpressure.as_ref(),
+            errors,
+        );
+    }
+
+    validate_backpressure_override(
+        file,
+        &prefix,
+        ("default_queue_depth", flow.default_queue_depth),
+        flow.backpressure.as_ref(),
+        errors,
+    );
+
+    validate_connectivity(file, name, &prefix, flow, errors);
+}
+
+/// Validate the backpressure settings a flow or an edge, at `prefix`, makes
+/// for itself.
+///
+/// Both have a key of their own for the queue depth — `own` is its name and
+/// value — beside the `backpressure` table, which has one too. Setting both
+/// is harmless if they agree. If they do not, one of them would be ignored,
+/// and nothing says which the author meant.
+///
+/// # COLD PATH — called during pipeline validation.
+fn validate_backpressure_override(
+    file: &str,
+    prefix: &str,
+    own: (&str, Option<usize>),
+    nested: Option<&BackpressureOverride>,
+    errors: &mut ConfigErrors,
+) {
+    let (own_key, own_depth) = own;
+    let nested_depth = nested.and_then(|nested| nested.default_queue_depth);
+    let nested_key = "backpressure.default_queue_depth";
+
+    for (key, depth) in [(own_key, own_depth), (nested_key, nested_depth)] {
+        if depth == Some(0) {
+            errors.push(ConfigParseError::invalid_value(
+                file,
+                &format!("{prefix}.{key}"),
+                "0",
+                "a positive integer",
+                "Queue depth must be at least 1.",
+            ));
+        }
+    }
+    if let (Some(own_depth), Some(nested_depth)) = (own_depth, nested_depth) {
+        if own_depth != nested_depth {
+            errors.push(ConfigParseError::semantic(
+                file,
+                &format!("{prefix}.{nested_key}"),
+                &format!(
+                    "The queue depth is set twice: {own_key} = {own_depth} and \
+                     {nested_key} = {nested_depth}"
+                ),
+                &format!("Keep {own_key} and remove the other."),
+            ));
         }
     }
 
-    validate_connectivity(file, name, &prefix, flow, errors);
+    if let Some(policy) = nested.and_then(|nested| nested.backpressure_policy.as_ref()) {
+        validate_backpressure_policy(
+            file,
+            &format!("{prefix}.backpressure.backpressure_policy"),
+            policy,
+            errors,
+        );
+    }
+}
+
+/// Report `policy`, the value of `key`, if no backpressure policy goes by it.
+///
+/// # COLD PATH — called during validation.
+pub(crate) fn validate_backpressure_policy(
+    file: &str,
+    key: &str,
+    policy: &str,
+    errors: &mut ConfigErrors,
+) {
+    if policy.parse::<BackpressurePolicy>().is_err() {
+        let known = BackpressurePolicy::ALL.map(|policy| policy.name());
+        errors.push(ConfigParseError::invalid_value(
+            file,
+            key,
+            policy,
+            &format!("one of: {}", known.join(", ")),
+            "Use a supported backpressure policy.",
+        ));
+    }
 }
 
 /// Report every node of a flow that no edge touches.
@@ -789,5 +954,355 @@ to = { node = "sink", port = "input" }
         assert_eq!(pipeline.flows.len(), 2);
         assert!(pipeline.flows.contains_key("ingest"));
         assert!(pipeline.flows.contains_key("process"));
+    }
+
+    // -- What an edge's queue is, and who may say so --------------------------
+
+    /// A two-node flow whose flow table and one edge get the lines given.
+    fn flow_with(flow_lines: &str, edge_lines: &str) -> String {
+        format!(
+            r#"
+[flow.main]
+{flow_lines}
+
+[flow.main.nodes.source]
+component = "file://./source.wasm"
+interface = "torvyn:streaming/source"
+
+[flow.main.nodes.sink]
+component = "file://./sink.wasm"
+interface = "torvyn:streaming/sink"
+
+[[flow.main.edges]]
+from = {{ node = "source", port = "output" }}
+to = {{ node = "sink", port = "input" }}
+{edge_lines}
+"#
+        )
+    }
+
+    fn queue_of(flow_lines: &str, edge_lines: &str, runtime: &BackpressureConfig) -> EdgeQueue {
+        let toml = flow_with(flow_lines, edge_lines);
+        let pipeline = PipelineDefinition::from_toml_str(&toml, "Torvyn.toml")
+            .unwrap_or_else(|errors| panic!("{errors:?}\n{toml}"));
+        let flow = &pipeline.flows["main"];
+        flow.edge_queue(&flow.edges[0], runtime).unwrap()
+    }
+
+    fn runtime(depth: usize, policy: &str) -> BackpressureConfig {
+        BackpressureConfig {
+            default_queue_depth: depth,
+            backpressure_policy: policy.to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_edge_that_nothing_is_said_about_blocks_at_the_default_depth() {
+        assert_eq!(
+            queue_of("", "", &BackpressureConfig::default()),
+            EdgeQueue {
+                depth: torvyn_types::DEFAULT_QUEUE_DEPTH,
+                policy: BackpressurePolicy::BlockProducer,
+            }
+        );
+    }
+
+    /// The narrowest level that sets the depth decides it, whichever of its
+    /// two keys that level uses.
+    #[test]
+    fn the_narrowest_level_that_sets_the_depth_decides_it() {
+        let runtime = runtime(100, "block-producer");
+        let flow_keys = [
+            "default_queue_depth = 20",
+            "backpressure = { default_queue_depth = 20 }",
+        ];
+        let edge_keys = [
+            "queue_depth = 3",
+            "backpressure = { default_queue_depth = 3 }",
+        ];
+
+        assert_eq!(queue_of("", "", &runtime).depth, 100);
+        for flow in flow_keys {
+            assert_eq!(queue_of(flow, "", &runtime).depth, 20, "{flow}");
+        }
+        for edge in edge_keys {
+            assert_eq!(queue_of("", edge, &runtime).depth, 3, "{edge}");
+            for flow in flow_keys {
+                assert_eq!(queue_of(flow, edge, &runtime).depth, 3, "{flow} / {edge}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_narrowest_level_that_sets_the_policy_decides_it() {
+        let runtime = runtime(64, "error");
+        let flow = r#"backpressure = { backpressure_policy = "drop-newest" }"#;
+        let edge = r#"backpressure = { backpressure_policy = "drop-oldest" }"#;
+
+        assert_eq!(queue_of("", "", &runtime).policy, BackpressurePolicy::Error);
+        assert_eq!(
+            queue_of(flow, "", &runtime).policy,
+            BackpressurePolicy::DropNewest
+        );
+        assert_eq!(
+            queue_of("", edge, &runtime).policy,
+            BackpressurePolicy::DropOldest
+        );
+        assert_eq!(
+            queue_of(flow, edge, &runtime).policy,
+            BackpressurePolicy::DropOldest
+        );
+        // An edge can go back to the default that a wider level has changed.
+        assert_eq!(
+            queue_of(
+                flow,
+                r#"backpressure = { backpressure_policy = "block-producer" }"#,
+                &runtime
+            )
+            .policy,
+            BackpressurePolicy::BlockProducer
+        );
+    }
+
+    /// A level that sets one of the two says nothing about the other. The
+    /// table used to be read with its defaults filled in, so an edge that
+    /// asked only to drop the oldest also asked, unawares, for 64 elements.
+    #[test]
+    fn depth_and_policy_are_inherited_separately() {
+        let runtime = runtime(100, "drop-newest");
+        assert_eq!(
+            queue_of(
+                "default_queue_depth = 20",
+                r#"backpressure = { backpressure_policy = "drop-oldest" }"#,
+                &runtime
+            ),
+            EdgeQueue {
+                depth: 20,
+                policy: BackpressurePolicy::DropOldest
+            }
+        );
+        assert_eq!(
+            queue_of(
+                r#"backpressure = { backpressure_policy = "error" }"#,
+                "queue_depth = 3",
+                &runtime
+            ),
+            EdgeQueue {
+                depth: 3,
+                policy: BackpressurePolicy::Error
+            }
+        );
+        assert_eq!(
+            queue_of(
+                r#"backpressure = { backpressure_policy = "error" }"#,
+                "",
+                &runtime
+            )
+            .depth,
+            100
+        );
+        assert_eq!(
+            queue_of("default_queue_depth = 20", "", &runtime).policy,
+            BackpressurePolicy::DropNewest
+        );
+    }
+
+    /// Every edge is resolved for itself.
+    #[test]
+    fn edges_of_one_flow_can_differ() {
+        let mut flow = PipelineDefinition::from_toml_str(
+            &flow_with("default_queue_depth = 20", "queue_depth = 3"),
+            "Torvyn.toml",
+        )
+        .unwrap()
+        .flows["main"]
+            .clone();
+        flow.edges.push(EdgeDef {
+            queue_depth: None,
+            ..flow.edges[0].clone()
+        });
+        let depths: Vec<usize> = flow
+            .edges
+            .iter()
+            .map(|edge| {
+                flow.edge_queue(edge, &BackpressureConfig::default())
+                    .unwrap()
+                    .depth
+            })
+            .collect();
+        assert_eq!(depths, [3, 20]);
+    }
+
+    /// Definitions built in code are not validated, so the resolver does not
+    /// assume that they were.
+    #[test]
+    fn a_setting_that_makes_no_sense_is_reported_by_the_resolver_too() {
+        let pipeline =
+            PipelineDefinition::from_toml_str(MINIMAL_PIPELINE, "pipeline.toml").unwrap();
+        let flow = &pipeline.flows["main"];
+        let edge = &flow.edges[0];
+
+        let zero = flow.edge_queue(edge, &runtime(0, "block-producer"));
+        assert!(zero.unwrap_err().contains("at least 1"));
+        let unknown = flow.edge_queue(edge, &runtime(64, "banana")).unwrap_err();
+        assert!(unknown.contains("banana"), "{unknown}");
+        assert!(unknown.contains("drop-oldest"), "{unknown}");
+        // One that a narrower level overrides does not apply.
+        let own = EdgeDef {
+            queue_depth: Some(8),
+            backpressure: Some(BackpressureOverride {
+                backpressure_policy: Some("drop-newest".to_owned()),
+                default_queue_depth: None,
+            }),
+            ..edge.clone()
+        };
+        assert_eq!(
+            flow.edge_queue(&own, &runtime(0, "banana")).unwrap(),
+            EdgeQueue {
+                depth: 8,
+                policy: BackpressurePolicy::DropNewest
+            }
+        );
+    }
+
+    /// Validate a flow both ways a manifest's flows are read — as `torvyn
+    /// run` reads them, and as `torvyn check` does — and return what was
+    /// wrong, having checked that they agree.
+    fn problems(flow_lines: &str, edge_lines: &str) -> Vec<String> {
+        let toml = flow_with(flow_lines, edge_lines);
+        let as_text = |result: Result<(), Vec<ConfigParseError>>| -> Vec<String> {
+            result
+                .err()
+                .unwrap_or_default()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let whole = as_text(PipelineDefinition::from_toml_str(&toml, "Torvyn.toml").map(|_| ()));
+
+        let table: toml::Value = toml::from_str(&toml).unwrap();
+        let flows: BTreeMap<String, toml::Value> = table["flow"].clone().try_into().unwrap();
+        let inline =
+            as_text(PipelineDefinition::from_manifest_flows(&flows, "Torvyn.toml").map(|_| ()));
+        assert_eq!(whole, inline);
+        whole
+    }
+
+    #[test]
+    fn a_queue_of_no_elements_is_refused_at_every_level() {
+        for (flow, edge, key) in [
+            (
+                "default_queue_depth = 0",
+                "",
+                "flow.main.default_queue_depth",
+            ),
+            (
+                "backpressure = { default_queue_depth = 0 }",
+                "",
+                "flow.main.backpressure.default_queue_depth",
+            ),
+            ("", "queue_depth = 0", "flow.main.edges[0].queue_depth"),
+            (
+                "",
+                "backpressure = { default_queue_depth = 0 }",
+                "flow.main.edges[0].backpressure.default_queue_depth",
+            ),
+        ] {
+            let problems = problems(flow, edge);
+            assert_eq!(problems.len(), 1, "{flow}{edge}: {problems:?}");
+            assert!(problems[0].contains(key), "{problems:?} should name {key}");
+        }
+    }
+
+    /// A policy that does not exist used to be read as `block-producer`, on
+    /// an edge or a flow, without a word.
+    #[test]
+    fn a_policy_that_does_not_exist_is_refused_at_every_level() {
+        let banana = r#"backpressure = { backpressure_policy = "banana" }"#;
+        for (flow, edge, key) in [
+            (banana, "", "flow.main.backpressure.backpressure_policy"),
+            (
+                "",
+                banana,
+                "flow.main.edges[0].backpressure.backpressure_policy",
+            ),
+        ] {
+            let problems = problems(flow, edge);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            for part in [
+                key,
+                "banana",
+                "block-producer, drop-oldest, drop-newest, error",
+            ] {
+                assert!(
+                    problems[0].contains(part),
+                    "{problems:?} should say {part:?}"
+                );
+            }
+        }
+        for policy in BackpressurePolicy::ALL {
+            let named = format!(
+                r#"backpressure = {{ backpressure_policy = "{}" }}"#,
+                policy.name()
+            );
+            assert_eq!(problems(&named, &named), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_level_that_sets_two_different_depths_is_refused() {
+        for (flow, edge, key, own) in [
+            (
+                "default_queue_depth = 8\nbackpressure = { default_queue_depth = 9 }",
+                "",
+                "flow.main.backpressure.default_queue_depth",
+                "default_queue_depth = 8",
+            ),
+            (
+                "",
+                "queue_depth = 8\nbackpressure = { default_queue_depth = 9 }",
+                "flow.main.edges[0].backpressure.default_queue_depth",
+                "queue_depth = 8",
+            ),
+        ] {
+            let problems = problems(flow, edge);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            for part in [key, own, "backpressure.default_queue_depth = 9"] {
+                assert!(
+                    problems[0].contains(part),
+                    "{problems:?} should say {part:?}"
+                );
+            }
+        }
+
+        // The same depth twice is only a repetition, and different depths at
+        // different levels are what the levels are for.
+        assert_eq!(
+            problems(
+                "default_queue_depth = 8\nbackpressure = { default_queue_depth = 8 }",
+                "queue_depth = 9\nbackpressure = { default_queue_depth = 9 }",
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    /// What a flow leaves unset stays unset when its definition is written
+    /// out and read back, rather than turning into a default.
+    #[test]
+    fn an_override_survives_being_written_out() {
+        let edge = r#"backpressure = { backpressure_policy = "drop-oldest" }"#;
+        let original =
+            PipelineDefinition::from_toml_str(&flow_with("", edge), "Torvyn.toml").unwrap();
+        let written = toml::to_string(&original).unwrap();
+        let restored = PipelineDefinition::from_toml_str(&written, "Torvyn.toml").unwrap();
+        assert_eq!(original, restored);
+        assert_eq!(
+            restored.flows["main"].edges[0]
+                .backpressure
+                .as_ref()
+                .unwrap()
+                .default_queue_depth,
+            None
+        );
     }
 }

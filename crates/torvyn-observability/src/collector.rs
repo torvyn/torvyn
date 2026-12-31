@@ -415,6 +415,21 @@ impl EventSink for ObservabilityCollector {
         }
     }
 
+    /// # HOT PATH
+    #[inline]
+    fn record_element_dropped(&self, flow_id: FlowId, stream_id: StreamId, _element_sequence: u64) {
+        let level = self.current_level();
+        if !level.is_enabled() {
+            return;
+        }
+
+        if let Some(flow_metrics) = self.metrics.get_flow(flow_id) {
+            if let Some(stream) = flow_metrics.stream(stream_id) {
+                stream.elements_dropped.increment(1);
+            }
+        }
+    }
+
     /// # WARM PATH
     #[inline]
     fn record_backpressure(
@@ -786,6 +801,11 @@ mod tests {
         );
 
         collector.record_element_transfer(FlowId::new(1), StreamId::new(1), 0, 5);
+        collector.record_element_dropped(FlowId::new(1), StreamId::new(1), 1);
+        collector.record_element_dropped(FlowId::new(1), StreamId::new(1), 2);
+        // A stream the flow does not have, and a flow there is not.
+        collector.record_element_dropped(FlowId::new(1), StreamId::new(9), 3);
+        collector.record_element_dropped(FlowId::new(9), StreamId::new(1), 4);
         collector.record_backpressure(FlowId::new(1), StreamId::new(1), true, 64, 3000);
         collector.record_backpressure(FlowId::new(1), StreamId::new(1), false, 32, 7500);
         collector.record_copy(
@@ -804,6 +824,8 @@ mod tests {
         assert_eq!(snap.elements_delivered, 1);
         assert_eq!(snap.components[0].invocations, 1);
         assert_eq!(snap.streams[0].elements, 1);
+        assert_eq!(snap.streams[0].elements_dropped, 2);
+        assert_eq!(snap.elements_dropped(), 2);
         assert_eq!(snap.streams[0].backpressure_events, 1);
         assert_eq!(snap.streams[0].backpressure_duration_ns, 4_500);
         assert_eq!(snap.copies_total, 1);

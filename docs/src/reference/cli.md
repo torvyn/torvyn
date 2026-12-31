@@ -189,7 +189,7 @@ Options:
 
 Runs `torvyn check` and `torvyn link` implicitly before execution. Prints a summary when the flow ends — on completion, or once it has been stopped.
 
-`Elements` counts what the flow's sources produced — each element once, however many stages it passes through — and `Delivered` counts what its sinks consumed, one per element per sink. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. `Duration` is the flow's own, as the runtime measured it from start to end — or, for a run stopped early, the time until it was told to stop, not counting how long it then took to drain — and `Throughput` is elements over that duration.
+`Elements` counts what the flow's sources produced — each element once, however many stages it passes through — and `Delivered` counts what its sinks consumed, one per element per sink. They differ when a processor filters elements out, when a flow stops with elements still in flight, and when a fan-out delivers each element to several sinks. They differ too when a full queue discards elements, which only one with a [policy that drops](../concepts/backpressure.md#when-a-queue-is-full) does; the summary then has a `Dropped` line (`elements_dropped` in JSON). `Duration` is the flow's own, as the runtime measured it from start to end — or, for a run stopped early, the time until it was told to stop, not counting how long it then took to drain — and `Throughput` is elements over that duration.
 
 The summary ends with the state the flow terminated in. A flow that failed is reported as a failure: the command names the node that failed and the error it returned, and exits non-zero.
 
@@ -254,7 +254,7 @@ Options:
   --output-trace <PATH>   Write trace data to file (default: stdout)
   --trace-format <FMT>    Trace output: pretty (default), json, otlp
   --show-buffers          Include buffer content snapshots (not implemented)
-  --show-backpressure     Include per-stream backpressure detail
+  --show-backpressure     Include per-stream detail: backpressure and drops
 ```
 
 Runs the flow at Diagnostic-level observability, which is the level at which the runtime retains a span per component invocation instead of folding invocations into aggregate histograms. Head sampling is set to 1.0 so the flow being traced is always traced.
@@ -313,7 +313,7 @@ Reports, over the measurement window that follows the warmup:
 - **Latency** — end-to-end percentiles, from an element's entry at its source to its consumption at a sink. They are estimates from a fixed-bucket histogram, bounded by the latencies actually observed, and computed from the window's samples alone, so the warmup does not reach them.
 - **Per-component latency** — each component's processing time per invocation.
 - **Resources** — buffers allocated, the share of them a buffer pool served rather than the system allocator (`n/a` when nothing was allocated), and buffer copies.
-- **Scheduling** — backpressure activations, and each stream connection's peak queue depth against the capacity it was configured with. A peak is a high-water mark, which cannot be split at the end of the warmup, so it covers the whole run.
+- **Scheduling** — backpressure activations, elements discarded by full queues, and each stream connection's peak queue depth against the capacity it was configured with. A peak is a high-water mark, which cannot be split at the end of the warmup, so it covers the whole run.
 
 Nothing is reported that the runtime does not measure: there is no peak-memory or scheduler-wakeup figure.
 

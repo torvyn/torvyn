@@ -86,8 +86,13 @@ pub async fn execute_flow_startup(
     //         reason: format!("No flow named '{flow_name}' in configuration"),
     //     })?;
     //
-    // let topology =
-    //     torvyn_pipeline::flow_def_to_topology(flow_name, flow_def, &config.security)
+    // let topology = torvyn_pipeline::flow_def_to_topology(
+    //     flow_name,
+    //     flow_def,
+    //     &config.security,
+    //     &config.runtime.backpressure,
+    //     &components,
+    // )
     //     .map_err(|e| StartupError::FlowStartup {
     //         flow_name: flow_name.to_owned(),
     //         stage: StartupStage::TopologyConstruction,

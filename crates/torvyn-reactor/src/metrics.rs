@@ -16,8 +16,12 @@ use torvyn_types::{ComponentId, StreamId};
 /// # HOT PATH — updated per element.
 #[derive(Clone, Debug, Default)]
 pub struct StreamMetrics {
-    /// Total elements that have passed through this stream.
+    /// Total elements queued on this stream.
     pub elements_total: u64,
+    /// Elements this stream discarded because its queue was full, under a
+    /// policy that drops. One dropped after waiting in the queue is also in
+    /// `elements_total`; one dropped on arrival is not.
+    pub elements_dropped: u64,
     /// Total backpressure events on this stream.
     pub backpressure_events: u64,
     /// Cumulative time spent in backpressure state.
@@ -46,6 +50,14 @@ impl StreamMetrics {
             self.peak_queue_depth = queue_depth;
         }
         self.last_activity = Some(Instant::now());
+    }
+
+    /// Record that an element was discarded because the queue was full.
+    ///
+    /// # HOT PATH — zero-alloc.
+    #[inline(always)]
+    pub fn record_drop(&mut self) {
+        self.elements_dropped += 1;
     }
 
     /// Record a backpressure event.
@@ -112,6 +124,8 @@ pub struct FlowCompletionStats {
     pub total_duration: Duration,
     /// Total elements processed across all streams.
     pub total_elements: u64,
+    /// Total elements discarded by full queues across all streams.
+    pub total_elements_dropped: u64,
     /// Total backpressure events across all streams.
     pub total_backpressure_events: u64,
     /// Cumulative backpressure duration across all streams.
@@ -130,6 +144,7 @@ impl FlowCompletionStats {
         Self {
             total_duration,
             total_elements: 0,
+            total_elements_dropped: 0,
             total_backpressure_events: 0,
             total_backpressure_duration: Duration::ZERO,
             stream_stats: HashMap::new(),
@@ -143,6 +158,7 @@ impl FlowCompletionStats {
     pub fn aggregate_from_streams(&mut self, streams: &[(StreamId, StreamMetrics)]) {
         for (id, metrics) in streams {
             self.total_elements += metrics.elements_total;
+            self.total_elements_dropped += metrics.elements_dropped;
             self.total_backpressure_events += metrics.backpressure_events;
             self.total_backpressure_duration += metrics.backpressure_duration;
             self.stream_stats.insert(*id, metrics.clone());
@@ -168,6 +184,8 @@ pub struct ReactorMetrics {
     pub total_flows_completed: u64,
     /// Total elements processed across all flows and streams.
     pub total_elements_processed: u64,
+    /// Total elements discarded by full queues across all flows and streams.
+    pub total_elements_dropped: u64,
     /// Cumulative scheduling overhead (time spent in the scheduler, not in components).
     pub scheduling_overhead: Duration,
     /// Total yields across all flows.
@@ -199,6 +217,7 @@ impl ReactorMetrics {
         self.active_flows = self.active_flows.saturating_sub(1);
         self.total_flows_completed += 1;
         self.total_elements_processed += stats.total_elements;
+        self.total_elements_dropped += stats.total_elements_dropped;
         self.total_backpressure_events += stats.total_backpressure_events;
         self.total_backpressure_duration += stats.total_backpressure_duration;
     }
@@ -238,6 +257,16 @@ mod tests {
     }
 
     #[test]
+    fn test_stream_metrics_count_drops_apart_from_what_was_queued() {
+        let mut m = StreamMetrics::new();
+        m.record_enqueue(1);
+        m.record_drop();
+        m.record_drop();
+        assert_eq!(m.elements_dropped, 2);
+        assert_eq!(m.elements_total, 1);
+    }
+
+    #[test]
     fn test_stream_metrics_backpressure() {
         let mut m = StreamMetrics::new();
         m.record_backpressure_event();
@@ -263,18 +292,21 @@ mod tests {
             (StreamId::new(0), {
                 let mut m = StreamMetrics::new();
                 m.elements_total = 100;
+                m.elements_dropped = 7;
                 m.backpressure_events = 2;
                 m
             }),
             (StreamId::new(1), {
                 let mut m = StreamMetrics::new();
                 m.elements_total = 100;
+                m.elements_dropped = 5;
                 m.backpressure_events = 1;
                 m
             }),
         ];
         stats.aggregate_from_streams(&stream_data);
         assert_eq!(stats.total_elements, 200);
+        assert_eq!(stats.total_elements_dropped, 12);
         assert_eq!(stats.total_backpressure_events, 3);
         assert_eq!(stats.stream_stats.len(), 2);
     }
@@ -297,12 +329,14 @@ mod tests {
 
         let mut stats = FlowCompletionStats::new(Duration::from_secs(1));
         stats.total_elements = 50;
+        stats.total_elements_dropped = 9;
         stats.total_backpressure_events = 3;
         m.record_flow_completed(&stats);
 
         assert_eq!(m.active_flows, 1);
         assert_eq!(m.total_flows_completed, 1);
         assert_eq!(m.total_elements_processed, 50);
+        assert_eq!(m.total_elements_dropped, 9);
         assert_eq!(m.total_backpressure_events, 3);
     }
 

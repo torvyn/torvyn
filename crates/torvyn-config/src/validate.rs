@@ -5,15 +5,11 @@
 
 use crate::error::{ConfigErrors, ConfigParseError};
 use crate::manifest::ComponentManifest;
-use crate::pipeline::PipelineDefinition;
+use crate::pipeline::{validate_backpressure_policy, PipelineDefinition};
 use crate::runtime::parse_memory_size;
 
 /// Valid scheduling policy names.
 const VALID_SCHEDULING_POLICIES: &[&str] = &["round-robin", "weighted-fair", "priority"];
-
-/// Valid backpressure policy names.
-const VALID_BACKPRESSURE_POLICIES: &[&str] =
-    &["block-producer", "drop-oldest", "drop-newest", "error"];
 
 /// Valid tracing exporter names.
 const VALID_TRACING_EXPORTERS: &[&str] = &["otlp-grpc", "otlp-http", "stdout", "none"];
@@ -140,15 +136,12 @@ fn validate_runtime_config(
     }
 
     // Validate backpressure policy
-    if !VALID_BACKPRESSURE_POLICIES.contains(&config.backpressure.backpressure_policy.as_str()) {
-        errors.push(ConfigParseError::invalid_value(
-            file,
-            "runtime.backpressure.backpressure_policy",
-            &config.backpressure.backpressure_policy,
-            &format!("one of: {}", VALID_BACKPRESSURE_POLICIES.join(", ")),
-            "Use a supported backpressure policy.",
-        ));
-    }
+    validate_backpressure_policy(
+        file,
+        "runtime.backpressure.backpressure_policy",
+        &config.backpressure.backpressure_policy,
+        errors,
+    );
 
     // Validate queue depth
     if config.backpressure.default_queue_depth == 0 {
@@ -290,7 +283,15 @@ backpressure_policy = "explode"
 "#;
         let manifest = ComponentManifest::from_toml_str(toml_str, "f").unwrap();
         let errors = validate_manifest(&manifest, "f");
-        assert!(!errors.is_empty());
+        let policy_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.key_path == "runtime.backpressure.backpressure_policy")
+            .collect();
+        assert_eq!(policy_errors.len(), 1, "{errors:?}");
+        let message = policy_errors[0].to_string();
+        for part in ["explode", "block-producer, drop-oldest, drop-newest, error"] {
+            assert!(message.contains(part), "{message:?} should say {part:?}");
+        }
     }
 
     #[test]

@@ -558,7 +558,9 @@ Other policies behave differently:
 | `BlockProducer` | Suspend producer until space available | No |
 | `DropOldest` | Discard oldest element in queue, enqueue new one | Yes |
 | `DropNewest` | Discard the new element being produced | Yes |
-| `Error` | Return `ReactorError::QueueError` to producer | No (but flow may fail) |
+| `Error` | Fail the flow with `FlowError::QueueOverflow` (E0425), naming both ends of the queue | Yes, the new element |
+
+With any of these three the producer is never suspended, and dropped elements are counted: `torvyn run`, `trace`, and `bench` report them.
 
 > **Source:** [crates/torvyn-types/src/enums.rs](../crates/torvyn-types/src/enums.rs), `BackpressurePolicy`; [04_reactor_and_scheduling.md](../docs/design/04_reactor_and_scheduling.md), Section 5.
 
@@ -579,6 +581,7 @@ Other policies behave differently:
    ```toml
    [flow.main]
    default_queue_depth = 128
+   backpressure = { backpressure_policy = "drop-newest" }
    ```
 
 3. **Per-edge override** (on individual `[[flow.NAME.edges]]`):
@@ -591,6 +594,8 @@ Other policies behave differently:
      [flow.main.edges.backpressure]
      backpressure_policy = "drop-oldest"
    ```
+
+Depth and policy are looked up separately: an edge that sets only a policy keeps the depth its flow or the runtime gives it.
 
 **Low watermark ratio** is currently a global constant (`DEFAULT_LOW_WATERMARK_RATIO = 0.5`, meaning 50% of capacity). Per-edge watermark configuration is planned for a future release.
 

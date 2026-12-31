@@ -227,3 +227,104 @@ fn every_section_rejects_an_unknown_key() {
             .stderr(predicate::str::contains("Unknown configuration"));
     }
 }
+
+/// A queue setting that names no policy, or no usable depth, is refused
+/// wherever in the manifest it is written, by `check` and by `run` alike.
+///
+/// Only the edge's own `queue_depth` was looked at. A policy of `"banana"` on
+/// an edge passed `check` and ran as `block-producer`, and a flow's
+/// `default_queue_depth = 0` passed `check` and ran with 64.
+#[test]
+fn a_queue_setting_that_cannot_take_effect_is_refused() {
+    let edge = "to = { node = \"sink\", port = \"input\" }";
+    let on_the_edge = |line: &str| VALID_MANIFEST.replace(edge, &format!("{edge}\n{line}"));
+    let in_a_table = |table: &str, line: &str| format!("{VALID_MANIFEST}\n[{table}]\n{line}\n");
+    let banana = "backpressure_policy = \"banana\"";
+
+    for (manifest, key, value) in [
+        (
+            on_the_edge(&format!("backpressure = {{ {banana} }}")),
+            "flow.main.edges[0].backpressure.backpressure_policy",
+            "banana",
+        ),
+        (
+            in_a_table("flow.main.backpressure", banana),
+            "flow.main.backpressure.backpressure_policy",
+            "banana",
+        ),
+        (
+            in_a_table("runtime.backpressure", banana),
+            "runtime.backpressure.backpressure_policy",
+            "banana",
+        ),
+        (
+            in_a_table("flow.main.backpressure", "default_queue_depth = 0"),
+            "flow.main.backpressure.default_queue_depth",
+            "0",
+        ),
+        (
+            VALID_MANIFEST.replace(
+                "[flow.main.nodes.source]",
+                "[flow.main]\ndefault_queue_depth = 0\n\n[flow.main.nodes.source]",
+            ),
+            "flow.main.default_queue_depth",
+            "0",
+        ),
+        (
+            in_a_table("runtime.backpressure", "default_queue_depth = 0"),
+            "runtime.backpressure.default_queue_depth",
+            "0",
+        ),
+        (
+            on_the_edge("queue_depth = 8\nbackpressure = { default_queue_depth = 9 }"),
+            "flow.main.edges[0].backpressure.default_queue_depth",
+            "queue_depth = 8",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let project = project_with(dir.path(), &manifest);
+        // Whoever wrote a policy that does not exist needs to know which do.
+        let help = if value == "banana" {
+            "block-producer, drop-oldest, drop-newest, error"
+        } else {
+            ""
+        };
+        for command in ["check", "run"] {
+            Command::cargo_bin("torvyn")
+                .unwrap()
+                .arg(command)
+                .current_dir(&project)
+                .assert()
+                .failure()
+                .stderr(
+                    predicate::str::contains(key)
+                        .and(predicate::str::contains(value))
+                        .and(predicate::str::contains(help)),
+                );
+        }
+    }
+}
+
+/// Every policy the reference documents is accepted, at every level.
+#[test]
+fn every_backpressure_policy_is_accepted_at_every_level() {
+    let edge = "to = { node = \"sink\", port = \"input\" }";
+    for policy in ["block-producer", "drop-oldest", "drop-newest", "error"] {
+        let set = format!("backpressure_policy = \"{policy}\"");
+        let manifest = VALID_MANIFEST.replace(
+            edge,
+            &format!("{edge}\nqueue_depth = 8\nbackpressure = {{ {set} }}"),
+        ) + &format!(
+            "\n[flow.main.backpressure]\ndefault_queue_depth = 16\n{set}\n\
+             \n[runtime.backpressure]\ndefault_queue_depth = 32\n{set}\n"
+        );
+        let dir = TempDir::new().unwrap();
+        let project = project_with(dir.path(), &manifest);
+        Command::cargo_bin("torvyn")
+            .unwrap()
+            .args(["check"])
+            .current_dir(&project)
+            .assert()
+            .success();
+    }
+}

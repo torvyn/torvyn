@@ -262,6 +262,15 @@ impl ComponentInvoker for TestInvoker {
         Ok(())
     }
 
+    /// Nor is there anything to release.
+    fn release_payload(
+        &self,
+        _producer: &ComponentInstance,
+        _payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        Ok(())
+    }
+
     async fn invoke_init(
         &self,
         _instance: &mut ComponentInstance,
@@ -713,6 +722,14 @@ pub mod real_wasm {
             self.inner.share_payload(producer, payload, consumers)
         }
 
+        fn release_payload(
+            &self,
+            producer: &ComponentInstance,
+            payload: BufferHandle,
+        ) -> Result<(), ProcessError> {
+            self.inner.release_payload(producer, payload)
+        }
+
         async fn invoke_init(
             &self,
             instance: &mut ComponentInstance,
@@ -850,6 +867,14 @@ pub mod real_wasm {
             consumers: std::num::NonZeroU32,
         ) -> Result<(), ProcessError> {
             self.inner.share_payload(producer, payload, consumers)
+        }
+
+        fn release_payload(
+            &self,
+            producer: &ComponentInstance,
+            payload: BufferHandle,
+        ) -> Result<(), ProcessError> {
+            self.inner.release_payload(producer, payload)
         }
 
         async fn invoke_init(

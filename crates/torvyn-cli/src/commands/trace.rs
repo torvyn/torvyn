@@ -19,7 +19,8 @@
 //! - **Summary latency percentiles** are the flow's end-to-end latency
 //!   histogram, measured from an element's pipeline-entry timestamp to its
 //!   consumption at the sink, so they *do* include queueing.
-//! - **Copies** and **backpressure events** come from the flow's metrics.
+//! - **Copies**, **backpressure events** and **dropped elements** come from
+//!   the flow's metrics.
 //!
 //! The two latency views differ for a real reason, and the report labels them
 //! accordingly rather than presenting one as the other.
@@ -80,6 +81,10 @@ pub struct TraceResult {
     pub total_copy_bytes: u64,
     /// Number of backpressure events across all streams.
     pub backpressure_events: u64,
+    /// Elements discarded because the queue they were for was full, across all
+    /// streams. An element's trace ends at the stage before the queue that
+    /// dropped it.
+    pub elements_dropped: u64,
     /// Whether the span buffer overflowed, meaning the traces below are the
     /// most recent window of the run rather than the whole run.
     pub truncated: bool,
@@ -103,6 +108,8 @@ pub struct StreamBackpressure {
     pub stream_id: u64,
     /// Times backpressure activated on this stream.
     pub events: u64,
+    /// Elements this stream discarded because its queue was full.
+    pub elements_dropped: u64,
     /// Deepest the queue got.
     pub queue_depth_peak: u64,
     /// Cumulative time this stream spent backpressured, in nanoseconds.
@@ -210,18 +217,31 @@ impl HumanRenderable for TraceResult {
             "Backpressure",
             &format!("{} events", self.backpressure_events),
         );
+        // Only a queue that is configured to drop does, so for most flows the
+        // line would only ever say zero.
+        if self.elements_dropped > 0 {
+            terminal::print_kv(
+                ctx,
+                "Dropped",
+                &super::run::dropped_by_full_queues(self.elements_dropped),
+            );
+        }
         if !self.trace_id.is_empty() {
             terminal::print_kv(ctx, "Trace ID", &self.trace_id);
         }
         for stream in &self.backpressure_by_stream {
+            let dropped = match stream.elements_dropped {
+                0 => String::new(),
+                elements => format!(", {elements} dropped"),
+            };
             terminal::print_kv(
                 ctx,
                 &format!("Stream {}", stream.stream_id),
                 &format!(
-                    "{} backpressure event(s), peak queue depth {}, {:.1}µs stalled",
+                    "{} backpressure event(s), peak queue depth {}, {:.1}µs stalled{dropped}",
                     stream.events,
                     stream.queue_depth_peak,
-                    ns_to_us(stream.stalled_ns)
+                    ns_to_us(stream.stalled_ns),
                 ),
             );
         }
@@ -613,6 +633,7 @@ fn build_result(run: TracedRun<'_>) -> TraceResult {
         backpressure_events: snapshot.map_or(0, |s| {
             s.streams.iter().map(|st| st.backpressure_events).sum()
         }),
+        elements_dropped: snapshot.map_or(0, FlowMetricsSnapshot::elements_dropped),
         backpressure_by_stream: if show_backpressure {
             snapshot.map_or_else(Vec::new, |s| {
                 s.streams
@@ -620,6 +641,7 @@ fn build_result(run: TracedRun<'_>) -> TraceResult {
                     .map(|st| StreamBackpressure {
                         stream_id: st.stream_id.as_u64(),
                         events: st.backpressure_events,
+                        elements_dropped: st.elements_dropped,
                         queue_depth_peak: st.queue_depth_peak,
                         stalled_ns: st.backpressure_duration_ns,
                     })
@@ -843,6 +865,51 @@ mod tests {
         assert!(result.traces.is_empty());
         assert_eq!(result.total_copies, 0);
         assert_eq!(result.avg_latency_us, 0.0);
+    }
+
+    #[test]
+    fn dropped_elements_are_totalled_and_shown_per_stream_on_request() {
+        use torvyn_observability::metrics::{flow_metrics::FlowMetrics, snapshot_flow};
+        use torvyn_types::{FlowId, StreamId};
+
+        let fm = FlowMetrics::new(
+            FlowId::new(1),
+            &[ComponentId::new(1), ComponentId::new(2)],
+            &[StreamId::new(0), StreamId::new(1)],
+            0,
+        );
+        for (stream, dropped) in [(0, 4), (1, 6)] {
+            fm.stream(StreamId::new(stream))
+                .unwrap()
+                .elements_dropped
+                .increment(dropped);
+        }
+        let snapshot = snapshot_flow(&fm);
+        let names = stage_names();
+        let report = |show_backpressure| {
+            build_result(TracedRun {
+                flow_name: "demo".to_owned(),
+                trace_id: String::new(),
+                truncated: false,
+                limit: None,
+                show_backpressure,
+                spans: &[],
+                stage_names: &names,
+                snapshot: Some(&snapshot),
+            })
+        };
+
+        let summary = report(false);
+        assert_eq!(summary.elements_dropped, 10);
+        assert!(summary.backpressure_by_stream.is_empty());
+
+        let detailed = report(true);
+        let per_stream: Vec<(u64, u64)> = detailed
+            .backpressure_by_stream
+            .iter()
+            .map(|s| (s.stream_id, s.elements_dropped))
+            .collect();
+        assert_eq!(per_stream, [(0, 4), (1, 6)]);
     }
 
     #[test]

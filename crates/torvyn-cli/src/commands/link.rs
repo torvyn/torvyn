@@ -168,18 +168,23 @@ pub async fn execute(
 
         // Add edges from the flow definition
         for edge_def in &flow_def.edges {
+            let queue = flow_def
+                .edge_queue(edge_def, &manifest.runtime.backpressure)
+                .map_err(|reason| CliError::Config {
+                    detail: format!(
+                        "flow '{flow_name}', edge from '{}' to '{}': {reason}",
+                        edge_def.from.node, edge_def.to.node
+                    ),
+                    file: Some(manifest_path.display().to_string()),
+                    suggestion: "Run `torvyn check` to see every problem in the manifest.".into(),
+                })?;
             topo.add_edge(torvyn_linker::TopologyEdge {
                 from_node: edge_def.from.node.clone(),
                 from_port: edge_def.from.port.clone(),
                 to_node: edge_def.to.node.clone(),
                 to_port: edge_def.to.port.clone(),
-                queue_depth: edge_def
-                    .queue_depth
-                    .and_then(|d| u32::try_from(d).ok())
-                    .unwrap_or_else(|| {
-                        u32::try_from(torvyn_types::DEFAULT_QUEUE_DEPTH).unwrap_or(64)
-                    }),
-                backpressure_policy: Default::default(),
+                queue_depth: u32::try_from(queue.depth).unwrap_or(u32::MAX),
+                backpressure_policy: queue.policy,
             });
         }
 

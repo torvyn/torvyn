@@ -35,7 +35,7 @@ use torvyn_host::{
     CancellationReason, FlowOutcome, FlowStage, HostError, ShutdownSignal, ShutdownSignals,
 };
 use torvyn_observability::FlowMetricsSnapshot;
-use torvyn_types::FlowState;
+use torvyn_types::{ComponentId, FlowState};
 
 /// What stopped a flow that had not finished by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -81,10 +81,15 @@ pub struct RunResult {
     pub elements_processed: u64,
     /// Elements the flow's sinks consumed: one per element per sink.
     ///
-    /// Fewer than `elements_processed` when a processor filtered elements out
-    /// or the flow stopped with elements in flight; a multiple of it when a
-    /// fan-out delivers each element to several sinks.
+    /// Fewer than `elements_processed` when a processor filtered elements out,
+    /// a full queue dropped some, or the flow stopped with elements in flight;
+    /// a multiple of it when a fan-out delivers each element to several sinks.
     pub elements_delivered: u64,
+    /// Elements discarded because the queue they were for was full, which only
+    /// a queue whose backpressure policy is `drop-oldest` or `drop-newest`
+    /// does. Under a fan-out, one element dropped by two branches counts
+    /// twice.
+    pub elements_dropped: u64,
     /// Average throughput in elements/second: `elements_processed` over the
     /// run's duration.
     pub throughput_elem_per_sec: f64,
@@ -126,6 +131,15 @@ impl HumanRenderable for RunResult {
         );
         terminal::print_kv(ctx, "Elements", &format!("{}", self.elements_processed));
         terminal::print_kv(ctx, "Delivered", &format!("{}", self.elements_delivered));
+        // Only a queue that is configured to drop does, so for most flows the
+        // line would only ever say zero.
+        if self.elements_dropped > 0 {
+            terminal::print_kv(
+                ctx,
+                "Dropped",
+                &dropped_by_full_queues(self.elements_dropped),
+            );
+        }
         terminal::print_kv(
             ctx,
             "Throughput",
@@ -408,19 +422,43 @@ pub(crate) fn describe_failure(
         return format!("flow \"{flow_name}\" failed");
     };
 
+    let name_of = |component: ComponentId| {
+        stages
+            .iter()
+            .find(|stage| stage.component_id == component)
+            .map_or_else(
+                || format!("component {component}"),
+                |stage| format!("component \"{}\"", stage.name),
+            )
+    };
+
     match reason {
         CancellationReason::DownstreamError { component, error } => {
-            let who = stages
-                .iter()
-                .find(|stage| stage.component_id == *component)
-                .map_or_else(
-                    || format!("component {component}"),
-                    |stage| format!("component \"{}\"", stage.name),
-                );
+            let who = name_of(*component);
             format!("flow \"{flow_name}\" failed: {who} returned {error}")
         }
+        CancellationReason::QueueOverflow {
+            producer,
+            consumer,
+            capacity,
+        } => format!(
+            "flow \"{flow_name}\" failed: {} produced an element for {} while the queue \
+             between them was full ({capacity} elements), and its backpressure policy is \
+             `error`",
+            name_of(*producer),
+            name_of(*consumer),
+        ),
         other => format!("flow \"{flow_name}\" failed: {other}"),
     }
+}
+
+/// Say how many elements full queues discarded.
+///
+/// Shared with `trace` and `bench`, so that all three say it alike.
+///
+/// COLD PATH.
+pub(crate) fn dropped_by_full_queues(elements: u64) -> String {
+    format!("{elements} (by full queues)")
 }
 
 /// What a flow's recorded metrics say it did. All zero when the flow has no
@@ -431,6 +469,8 @@ struct RunCounts {
     elements_processed: u64,
     /// Elements the sinks consumed.
     elements_delivered: u64,
+    /// Elements discarded by full queues.
+    elements_dropped: u64,
     /// Failed invocations.
     error_count: u64,
     /// Stages the metrics cover.
@@ -445,6 +485,7 @@ impl RunCounts {
         Self {
             elements_processed: snapshot.elements_total,
             elements_delivered: snapshot.elements_delivered,
+            elements_dropped: snapshot.elements_dropped(),
             error_count: snapshot.errors_total,
             component_count: snapshot.components.len(),
             edge_count: snapshot.streams.len(),
@@ -491,6 +532,7 @@ fn build_run_result(
         duration_secs,
         elements_processed: counts.elements_processed,
         elements_delivered: counts.elements_delivered,
+        elements_dropped: counts.elements_dropped,
         throughput_elem_per_sec,
         error_count: counts.error_count,
         flow_name,
@@ -647,7 +689,7 @@ mod tests {
         assert!(parse_duration("-5s").is_err());
     }
 
-    use torvyn_types::{ComponentId, ComponentRole, FlowState, ProcessError};
+    use torvyn_types::{ComponentRole, ProcessError};
 
     fn completed() -> FlowOutcome {
         FlowOutcome {
@@ -680,6 +722,7 @@ mod tests {
         RunCounts {
             elements_processed,
             elements_delivered,
+            elements_dropped: 0,
             error_count,
             component_count: 4,
             edge_count: 3,
@@ -865,6 +908,13 @@ mod tests {
             fm.end_to_end_latency.record(1_000);
         }
         fm.errors_total.increment(2);
+        // Counted over every stream.
+        for (stream, dropped) in [(0, 2), (1, 1)] {
+            fm.stream(torvyn_types::StreamId::new(stream))
+                .unwrap()
+                .elements_dropped
+                .increment(dropped);
+        }
         let snapshot = torvyn_observability::metrics::snapshot_flow(&fm);
 
         assert_eq!(
@@ -872,6 +922,7 @@ mod tests {
             RunCounts {
                 elements_processed: 10,
                 elements_delivered: 7,
+                elements_dropped: 3,
                 error_count: 2,
                 component_count: 3,
                 edge_count: 2,
@@ -894,6 +945,27 @@ mod tests {
         assert!(json.get("peak_memory_bytes").is_none(), "{json}");
         assert_eq!(json["elements_processed"], 1);
         assert_eq!(json["elements_delivered"], 1);
+        // Always there for a machine to read, though the summary printed for
+        // a person has no line for it unless there were some.
+        assert_eq!(json["elements_dropped"], 0);
+    }
+
+    #[test]
+    fn test_build_run_result_carries_the_elements_dropped() {
+        let result = build_run_result(
+            "f".into(),
+            Duration::from_secs(1),
+            None,
+            RunCounts {
+                elements_dropped: 384,
+                ..counts(1_000, 616, 0)
+            },
+            Some(&completed()),
+        );
+        assert_eq!(result.elements_dropped, 384);
+        // Dropping what does not fit is what the queue was told to do.
+        assert!(!result.failed);
+        assert_eq!(result.error_count, 0);
     }
 
     /// The summary must say which state the flow ended in. Without it the
@@ -989,6 +1061,35 @@ mod tests {
             duration: None,
         };
         assert!(describe_failure("main", &no_reason, &[]).contains("failed"));
+    }
+
+    /// A queue has two ends, and the message names both: the one that fell
+    /// behind is where to look, and the pair is how the manifest names the
+    /// edge to change.
+    #[test]
+    fn a_queue_overflow_names_the_nodes_at_both_ends_of_the_queue() {
+        let stages = [
+            stage(1, "sensor", ComponentRole::Source),
+            stage(2, "archive", ComponentRole::Sink),
+        ];
+        let overflow = |producer, consumer| FlowOutcome {
+            state: FlowState::Failed,
+            reason: Some(CancellationReason::QueueOverflow {
+                producer: ComponentId::new(producer),
+                consumer: ComponentId::new(consumer),
+                capacity: 16,
+            }),
+            duration: None,
+        };
+        assert_eq!(
+            describe_failure("main", &overflow(1, 2), &stages),
+            "flow \"main\" failed: component \"sensor\" produced an element for component \
+             \"archive\" while the queue between them was full (16 elements), and its \
+             backpressure policy is `error`"
+        );
+        let unknown = describe_failure("main", &overflow(1, 7), &stages);
+        assert!(unknown.contains("\"sensor\""), "{unknown}");
+        assert!(unknown.contains('7'), "{unknown}");
     }
 
     /// A component the flow's stage list does not cover must still be named,

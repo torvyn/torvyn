@@ -21,7 +21,10 @@ use torvyn_pipeline::{
     flow_def_to_topology, instantiate_pipeline, ComponentIndex, PipelineTopology,
 };
 use torvyn_reactor::{cancellation::CancellationReason, FlowOutcome, ReactorHandle};
-use torvyn_types::{ComponentId, ComponentRole, FlowId, FlowState, StreamId, DEFAULT_QUEUE_DEPTH};
+use torvyn_types::{
+    BackpressurePolicy, ComponentId, ComponentRole, FlowId, FlowState, StreamId,
+    DEFAULT_QUEUE_DEPTH,
+};
 
 use crate::builder::HostConfig;
 use crate::error::{HostError, StartupError, StartupStage};
@@ -109,9 +112,12 @@ pub struct FlowStream {
     pub from: String,
     /// The consuming node's name, from the pipeline topology.
     pub to: String,
-    /// How many elements the stream's queue holds: the edge's `queue_depth`,
-    /// or the runtime default when the edge sets none.
+    /// How many elements the stream's queue holds: the edge's `queue_depth`
+    /// or, when the edge sets none, the flow's `default_queue_depth` or the
+    /// runtime's.
     pub capacity: usize,
+    /// What happens when an element is produced while the queue is full.
+    pub policy: BackpressurePolicy,
 }
 
 /// The stages of `topology`, under the identities the reactor gives them.
@@ -139,9 +145,10 @@ fn flow_stages(topology: &PipelineTopology) -> Vec<FlowStage> {
 /// gives them.
 ///
 /// The reactor numbers streams by connection index, and `instantiate_pipeline`
-/// builds one connection per topology edge, in order. A queue's capacity is
-/// the edge's `queue_depth` or, when the edge sets none, the flow default
-/// `FlowConfig::default_with_topology` installs — [`DEFAULT_QUEUE_DEPTH`].
+/// builds one connection per topology edge, in order. A topology built from a
+/// flow definition gives every edge its queue's capacity and policy. For an
+/// edge without one, the reactor applies the flow defaults that
+/// `FlowConfig::default_with_topology` installs, and so does this.
 ///
 /// COLD PATH — once per flow.
 fn flow_streams(topology: &PipelineTopology) -> Vec<FlowStream> {
@@ -162,6 +169,7 @@ fn flow_streams(topology: &PipelineTopology) -> Vec<FlowStream> {
                 .edge_config()
                 .queue_depth
                 .unwrap_or(DEFAULT_QUEUE_DEPTH),
+            policy: edge.edge_config().backpressure_policy.unwrap_or_default(),
         })
         .collect()
 }
@@ -397,18 +405,24 @@ impl TorvynHost {
         info!(flow_name = flow_name, "Starting flow");
 
         // Build the validated topology, resolving each component's capability
-        // grants into its WASI sandbox.
-        let topology =
-            flow_def_to_topology(flow_name, flow_def, &self.config.security, &self.components)
-                .map_err(|errors| StartupError::FlowStartup {
-                    flow_name: flow_name.to_owned(),
-                    stage: StartupStage::TopologyConstruction,
-                    reason: errors
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                })?;
+        // grants into its WASI sandbox, and each edge's queue from the levels
+        // of the manifest that can set it.
+        let topology = flow_def_to_topology(
+            flow_name,
+            flow_def,
+            &self.config.security,
+            &self.config.runtime.backpressure,
+            &self.components,
+        )
+        .map_err(|errors| StartupError::FlowStartup {
+            flow_name: flow_name.to_owned(),
+            stage: StartupStage::TopologyConstruction,
+            reason: errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        })?;
 
         // Compile, instantiate, run `lifecycle.init`, and register the flow
         // with the reactor. The reactor assigns the canonical flow identifier.
@@ -853,7 +867,7 @@ mod tests {
                 "input",
                 EdgeConfig {
                     queue_depth: Some(8),
-                    ..EdgeConfig::default()
+                    backpressure_policy: Some(BackpressurePolicy::DropNewest),
                 },
             )
             .build()
@@ -879,35 +893,42 @@ mod tests {
     }
 
     #[test]
-    fn test_flow_streams_name_each_edge_and_its_queue_capacity() {
+    fn test_flow_streams_name_each_edge_and_its_queue() {
         let streams = flow_streams(&fan_out_topology());
-        let stream = |id: u64, from: &str, to: &str, capacity: usize| FlowStream {
+        let stream = |id: u64, from: &str, to: &str, capacity, policy| FlowStream {
             stream_id: StreamId::new(id),
             from: from.to_owned(),
             to: to.to_owned(),
             capacity,
+            policy,
         };
+        // An edge that says nothing gets what the reactor would give it.
+        let (depth, blocks) = (DEFAULT_QUEUE_DEPTH, BackpressurePolicy::BlockProducer);
         assert_eq!(
             streams,
             [
-                stream(0, "source", "transform", DEFAULT_QUEUE_DEPTH),
-                stream(1, "transform", "sink", DEFAULT_QUEUE_DEPTH),
-                stream(2, "source", "audit", 8),
+                stream(0, "source", "transform", depth, blocks),
+                stream(1, "transform", "sink", depth, blocks),
+                stream(2, "source", "audit", 8, BackpressurePolicy::DropNewest),
             ]
         );
     }
 
-    /// `flow_streams` reports an edge without a `queue_depth` at the flow's
-    /// default capacity. That default is the reactor's to choose, so this
-    /// fails if the reactor ever chooses differently.
+    /// `flow_streams` reports an edge that sets nothing with the reactor's
+    /// defaults. Those are the reactor's to choose, so this fails if it ever
+    /// chooses differently.
     #[test]
-    fn test_reported_default_capacity_is_the_one_the_reactor_applies() {
+    fn test_reported_defaults_are_the_ones_the_reactor_applies() {
         let config =
             torvyn_reactor::FlowConfig::default_with_topology(torvyn_reactor::FlowTopology {
                 stages: Vec::new(),
                 connections: Vec::new(),
             });
         assert_eq!(config.default_queue_capacity, DEFAULT_QUEUE_DEPTH);
+        assert_eq!(
+            config.default_backpressure_policy,
+            BackpressurePolicy::default()
+        );
     }
 
     #[tokio::test]

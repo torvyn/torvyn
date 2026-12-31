@@ -163,8 +163,12 @@ impl std::fmt::Debug for ComponentMetrics {
 pub struct StreamMetrics {
     /// Stream connection identifier.
     pub stream_id: StreamId,
-    /// Total elements passed through this stream.
+    /// Total elements queued on this stream.
     pub elements: Counter,
+    /// Elements the stream discarded because its queue was full, under a
+    /// policy that drops. One dropped after waiting in the queue is also in
+    /// [`elements`](Self::elements); one dropped on arrival is not.
+    pub elements_dropped: Counter,
     /// Current queue depth.
     pub queue_depth: Gauge,
     /// Peak queue depth high-water mark.
@@ -191,6 +195,7 @@ impl StreamMetrics {
         Self {
             stream_id,
             elements: Counter::new(),
+            elements_dropped: Counter::new(),
             queue_depth: Gauge::new(),
             queue_depth_peak: Gauge::new(),
             backpressure_events: Counter::new(),

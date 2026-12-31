@@ -10,6 +10,7 @@
 //! Pre-allocated ring buffer over `VecDeque` because `VecDeque` may reallocate
 //! on internal growth even when logical length is bounded.
 
+use std::collections::TryReserveError;
 use std::fmt;
 use torvyn_types::BackpressurePolicy;
 
@@ -61,21 +62,37 @@ impl<T> BoundedQueue<T> {
     /// Create a new `BoundedQueue` with the given capacity.
     ///
     /// # Panics
-    /// Panics if `capacity == 0`.
+    /// Panics if `capacity == 0`, or if there is not the memory for it. Use
+    /// [`try_new`](Self::try_new) for a capacity that came from outside.
     ///
     /// # COLD PATH — called once per stream during flow setup.
     pub fn new(capacity: usize) -> Self {
+        Self::try_new(capacity)
+            .unwrap_or_else(|e| panic!("BoundedQueue of capacity {capacity}: {e}"))
+    }
+
+    /// Create a new `BoundedQueue` with the given capacity, or report that
+    /// there is not the memory for it: a queue is allocated in full when it is
+    /// created.
+    ///
+    /// # Errors
+    /// Returns the allocator's error if it refuses, or if the size overflows.
+    ///
+    /// # Panics
+    /// Panics if `capacity == 0`.
+    ///
+    /// # COLD PATH — called once per stream during flow setup.
+    pub fn try_new(capacity: usize) -> Result<Self, TryReserveError> {
         assert!(capacity > 0, "BoundedQueue capacity must be > 0");
-        let mut buf = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            buf.push(None);
-        }
-        Self {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity)?;
+        buf.resize_with(capacity, || None);
+        Ok(Self {
             buf,
             head: 0,
             len: 0,
             capacity,
-        }
+        })
     }
 
     /// Returns the fixed capacity of this queue.
@@ -259,6 +276,12 @@ mod tests {
     #[should_panic(expected = "capacity must be > 0")]
     fn test_zero_capacity_panics() {
         let _q: BoundedQueue<u32> = BoundedQueue::new(0);
+    }
+
+    #[test]
+    fn test_a_queue_there_is_no_memory_for_is_refused() {
+        assert!(BoundedQueue::<u64>::try_new(usize::MAX).is_err());
+        assert_eq!(BoundedQueue::<u64>::try_new(3).unwrap().capacity(), 3);
     }
 
     #[test]

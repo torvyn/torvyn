@@ -69,6 +69,8 @@ Every error produced by the Torvyn CLI and runtime includes a unique error code,
 | `E0401` | `ComponentTimeout` | A single component invocation exceeded its per-call timeout. | Increase `fuel_per_invocation` or optimize the component. |
 | `E0402` | `FlowCancelled` | The flow was cancelled by operator command or fatal error. | Check the cancellation reason in the flow trace. |
 | `E0410` | `FatalComponentError` | A component returned `process-error::fatal`. | The component cannot process further elements. Review component logs for the cause. |
+| `E0415` | `QueueTooLarge` | There is not the memory for one of the flow's queues, which are allocated in full when it starts. | Reduce `queue_depth` on the edge, or the `default_queue_depth` it inherits. |
+| `E0425` | `QueueOverflow` | An element was produced for a full queue whose `backpressure_policy` is `error`. | Find out why the consumer fell behind, increase the queue's depth, or choose a policy that blocks or drops. |
 
 ## Security Errors (E0500–E0599)
 

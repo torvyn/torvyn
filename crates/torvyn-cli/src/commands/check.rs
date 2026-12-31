@@ -372,15 +372,24 @@ fn check_flow_section(manifest_content: &str, manifest_path: &Path) -> Vec<Check
 }
 
 /// Render a configuration error as a check diagnostic.
+///
+/// A value that is not allowed is reported with what would have been: it is
+/// little use to be told only that a policy is not a supported one.
 fn flow_diagnostic(error: &torvyn_config::ConfigParseError, file: &str) -> CheckDiagnostic {
+    let mut message = error.message.clone();
+    if !error.key_path.is_empty() && !message.contains(&error.key_path) {
+        message = format!("{message} ({})", error.key_path);
+    }
+    if error.code == "E0703" {
+        message = format!(
+            "{message}: found {:?}, expected {}",
+            error.found, error.expected
+        );
+    }
     CheckDiagnostic {
         severity: "error".into(),
         code: error.code.to_string(),
-        message: if error.key_path.is_empty() {
-            error.message.clone()
-        } else {
-            format!("{} ({})", error.message, error.key_path)
-        },
+        message,
         location: Some(file.to_owned()),
         help: if error.suggestion.is_empty() {
             None

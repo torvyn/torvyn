@@ -59,9 +59,9 @@ pub use merge::{
     merge_backpressure_config, merge_observability_config, merge_runtime_config,
     merge_scheduling_config, merge_security_config,
 };
-pub use pipeline::{EdgeDef, EdgeEndpoint, FlowDef, NodeDef, PipelineDefinition};
+pub use pipeline::{EdgeDef, EdgeEndpoint, EdgeQueue, FlowDef, NodeDef, PipelineDefinition};
 pub use runtime::{
-    parse_memory_size, BackpressureConfig, CapabilityGrant, ObservabilityConfig, RuntimeConfig,
-    SchedulingConfig, SecurityConfig,
+    parse_memory_size, BackpressureConfig, BackpressureOverride, CapabilityGrant,
+    ObservabilityConfig, RuntimeConfig, SchedulingConfig, SecurityConfig,
 };
 pub use validate::{validate_manifest, validate_pipeline};

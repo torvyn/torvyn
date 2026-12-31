@@ -3,7 +3,9 @@
 //! Converts a [`torvyn_config::FlowDef`] (parsed from TOML) into a
 //! [`PipelineTopology`] (the validated in-memory topology model).
 
-use torvyn_config::{parse_memory_size, EdgeDef, FlowDef, NodeDef, SecurityConfig};
+use torvyn_config::{
+    parse_memory_size, BackpressureConfig, EdgeDef, FlowDef, NodeDef, SecurityConfig,
+};
 use torvyn_security::WasiConfiguration;
 use torvyn_types::ComponentRole;
 
@@ -13,6 +15,11 @@ use crate::resolve::ComponentIndex;
 use crate::topology::{EdgeConfig, NodeConfig, PipelineTopology};
 
 /// Convert a `FlowDef` (from config) into a `PipelineTopology`.
+///
+/// `backpressure` is what the manifest's `[runtime.backpressure]` sets for
+/// every flow. Each edge of the topology carries the queue depth and policy
+/// that apply to it, resolved from the edge, the flow, and `backpressure`; see
+/// [`FlowDef::edge_queue`].
 ///
 /// # COLD PATH — called once per flow during pipeline loading.
 ///
@@ -28,6 +35,7 @@ pub fn flow_def_to_topology(
     flow_name: &str,
     flow_def: &FlowDef,
     security: &SecurityConfig,
+    backpressure: &BackpressureConfig,
     components: &ComponentIndex,
 ) -> Result<PipelineTopology, Vec<PipelineError>> {
     let mut builder = PipelineTopologyBuilder::new(flow_name).description(&flow_def.description);
@@ -78,7 +86,16 @@ pub fn flow_def_to_topology(
 
     // Add edges
     for edge_def in &flow_def.edges {
-        let edge_config = edge_def_to_config(edge_def);
+        let edge_config =
+            edge_def_to_config(flow_def, edge_def, backpressure).map_err(|reason| {
+                vec![PipelineError::Subsystem {
+                    subsystem: "config",
+                    reason: format!(
+                        "flow '{flow_name}', edge from '{}' to '{}': {reason}",
+                        edge_def.from.node, edge_def.to.node
+                    ),
+                }]
+            })?;
         builder = builder.add_edge_with_config(
             &edge_def.from.node,
             &edge_def.from.port,
@@ -143,24 +160,24 @@ fn node_def_to_config(node_def: &NodeDef) -> Result<NodeConfig, String> {
     })
 }
 
-/// Convert an `EdgeDef` to an `EdgeConfig`.
+/// Convert an `EdgeDef` of `flow_def` to an `EdgeConfig`.
+///
+/// Both settings are filled in, whichever level they came from, so that
+/// nothing further on has to know that there are levels — or can forget one.
+/// The flow's and the runtime's used to be dropped here, and a policy that
+/// does not exist used to be read as `block-producer`.
 ///
 /// # COLD PATH
-fn edge_def_to_config(edge_def: &EdgeDef) -> EdgeConfig {
-    EdgeConfig {
-        queue_depth: edge_def.queue_depth,
-        backpressure_policy: edge_def.backpressure.as_ref().map(|bp| {
-            // LLI DEVIATION: BackpressureConfig.backpressure_policy is a String,
-            // not Option<String>. Match against the string value directly.
-            match bp.backpressure_policy.as_str() {
-                "drop-oldest" => torvyn_types::BackpressurePolicy::DropOldest,
-                "drop-newest" => torvyn_types::BackpressurePolicy::DropNewest,
-                "error" => torvyn_types::BackpressurePolicy::Error,
-                // "block-producer" and any unknown value default to BlockProducer
-                _ => torvyn_types::BackpressurePolicy::BlockProducer,
-            }
-        }),
-    }
+fn edge_def_to_config(
+    flow_def: &FlowDef,
+    edge_def: &EdgeDef,
+    backpressure: &BackpressureConfig,
+) -> Result<EdgeConfig, String> {
+    let queue = flow_def.edge_queue(edge_def, backpressure)?;
+    Ok(EdgeConfig {
+        queue_depth: Some(queue.depth),
+        backpressure_policy: Some(queue.policy),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +188,8 @@ fn edge_def_to_config(edge_def: &EdgeDef) -> EdgeConfig {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use torvyn_config::EdgeEndpoint;
+    use torvyn_config::{BackpressureOverride, EdgeEndpoint};
+    use torvyn_types::BackpressurePolicy;
 
     fn make_flow_def() -> FlowDef {
         let mut nodes = BTreeMap::new();
@@ -218,6 +236,7 @@ mod tests {
             "test",
             &flow,
             &SecurityConfig::default(),
+            &BackpressureConfig::default(),
             &ComponentIndex::empty(),
         )
         .unwrap();
@@ -253,8 +272,14 @@ mod tests {
             ..SecurityConfig::default()
         };
 
-        let topo =
-            flow_def_to_topology("test", &flow, &security, &ComponentIndex::empty()).unwrap();
+        let topo = flow_def_to_topology(
+            "test",
+            &flow,
+            &security,
+            &BackpressureConfig::default(),
+            &ComponentIndex::empty(),
+        )
+        .unwrap();
         let source = topo
             .nodes()
             .iter()
@@ -295,8 +320,14 @@ mod tests {
             ..SecurityConfig::default()
         };
 
-        let errors =
-            flow_def_to_topology("test", &flow, &security, &ComponentIndex::empty()).unwrap_err();
+        let errors = flow_def_to_topology(
+            "test",
+            &flow,
+            &security,
+            &BackpressureConfig::default(),
+            &ComponentIndex::empty(),
+        )
+        .unwrap_err();
         assert!(errors
             .iter()
             .any(|e| matches!(e, PipelineError::SandboxConfigFailed { .. })));
@@ -323,8 +354,14 @@ mod tests {
             ..SecurityConfig::default()
         };
 
-        let topo =
-            flow_def_to_topology("test", &flow, &security, &ComponentIndex::empty()).unwrap();
+        let topo = flow_def_to_topology(
+            "test",
+            &flow,
+            &security,
+            &BackpressureConfig::default(),
+            &ComponentIndex::empty(),
+        )
+        .unwrap();
         let source = topo
             .nodes()
             .iter()
@@ -358,8 +395,14 @@ mod tests {
             ..SecurityConfig::default()
         };
 
-        let errors =
-            flow_def_to_topology("test", &flow, &security, &ComponentIndex::empty()).unwrap_err();
+        let errors = flow_def_to_topology(
+            "test",
+            &flow,
+            &security,
+            &BackpressureConfig::default(),
+            &ComponentIndex::empty(),
+        )
+        .unwrap_err();
         let reason = errors
             .iter()
             .find_map(|e| match e {
@@ -453,5 +496,112 @@ mod tests {
         };
         let config = node_def_to_config(&node).expect("valid");
         assert_eq!(config.fuel_budget, Some(5_000_000));
+    }
+
+    // -- Queues ---------------------------------------------------------------
+
+    /// An edge's depth and policy, as the topology has them.
+    type Queue = (Option<usize>, Option<BackpressurePolicy>);
+
+    fn only_the_policy(policy: &str) -> BackpressureOverride {
+        BackpressureOverride {
+            default_queue_depth: None,
+            backpressure_policy: Some(policy.to_owned()),
+        }
+    }
+
+    /// Each edge's queue in the topology built from `flow`.
+    fn queues(
+        flow: &FlowDef,
+        backpressure: &BackpressureConfig,
+    ) -> Result<Vec<Queue>, Vec<PipelineError>> {
+        let topology = flow_def_to_topology(
+            "main",
+            flow,
+            &SecurityConfig::default(),
+            backpressure,
+            &ComponentIndex::empty(),
+        )?;
+        Ok(topology
+            .edges()
+            .iter()
+            .map(|edge| {
+                let config = edge.edge_config();
+                (config.queue_depth, config.backpressure_policy)
+            })
+            .collect())
+    }
+
+    /// Only an edge's own `queue_depth` used to reach the topology. The flow's
+    /// and the runtime's settings stopped here, and the reactor filled in
+    /// defaults of its own.
+    #[test]
+    fn a_queue_set_anywhere_in_the_manifest_reaches_the_topology() {
+        let runtime = BackpressureConfig {
+            default_queue_depth: 100,
+            backpressure_policy: "drop-newest".to_owned(),
+        };
+        let from_runtime = (Some(100), Some(BackpressurePolicy::DropNewest));
+        let from_flow = (Some(20), Some(BackpressurePolicy::Error));
+        let from_edge = (Some(3), Some(BackpressurePolicy::DropOldest));
+
+        // A source with two sinks, so with two edges.
+        let mut flow = make_flow_def();
+        let sink = flow.nodes["sink"].clone();
+        flow.nodes.insert("audit".to_owned(), sink);
+        let mut to_audit = flow.edges[0].clone();
+        to_audit.to.node = "audit".to_owned();
+        flow.edges.push(to_audit);
+        assert_eq!(
+            queues(&flow, &runtime).unwrap(),
+            [from_runtime, from_runtime]
+        );
+
+        flow.default_queue_depth = Some(20);
+        flow.backpressure = Some(only_the_policy("error"));
+        assert_eq!(queues(&flow, &runtime).unwrap(), [from_flow, from_flow]);
+
+        flow.edges[1].queue_depth = Some(3);
+        flow.edges[1].backpressure = Some(only_the_policy("drop-oldest"));
+        assert_eq!(queues(&flow, &runtime).unwrap(), [from_flow, from_edge]);
+    }
+
+    /// A flow defined in code has not been validated. A policy that does not
+    /// exist used to be taken for `block-producer`.
+    #[test]
+    fn a_queue_that_cannot_be_built_fails_the_pipeline_and_names_the_edge() {
+        let mut flow = make_flow_def();
+        flow.edges[0].backpressure = Some(only_the_policy("banana"));
+        let (from, to) = (
+            flow.edges[0].from.node.clone(),
+            flow.edges[0].to.node.clone(),
+        );
+        let message = |flow: &FlowDef, runtime: &BackpressureConfig| {
+            queues(flow, runtime)
+                .unwrap_err()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+
+        let unknown = message(&flow, &BackpressureConfig::default());
+        for part in ["main", "banana", "drop-oldest", &from, &to] {
+            assert!(
+                unknown.contains(part),
+                "{unknown:?} should mention {part:?}"
+            );
+        }
+
+        flow.edges[0].queue_depth = None;
+        flow.edges[0].backpressure = None;
+        let zero = message(
+            &flow,
+            &BackpressureConfig {
+                default_queue_depth: 0,
+                ..BackpressureConfig::default()
+            },
+        );
+        assert!(zero.contains("at least 1"), "{zero}");
     }
 }

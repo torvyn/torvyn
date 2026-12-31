@@ -356,6 +356,14 @@ impl ComponentInvoker for TeardownRecorder {
         self.inner.share_payload(producer, payload, consumers)
     }
 
+    fn release_payload(
+        &self,
+        producer: &ComponentInstance,
+        payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        self.inner.release_payload(producer, payload)
+    }
+
     async fn invoke_init(
         &self,
         instance: &mut ComponentInstance,

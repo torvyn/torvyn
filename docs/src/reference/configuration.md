@@ -108,9 +108,24 @@ Calls into a running flow's components — `pull`, `process`, and `push`, and as
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `default_queue_depth` | integer | `64` | Default bounded queue capacity per stream. |
-| `backpressure_policy` | string | `"block"` | Default policy. Values: `block`, `drop-oldest`, `drop-newest`, `error`. |
-| `low_watermark_ratio` | float | `0.5` | Queue depth ratio at which backpressure deactivates. |
+| `default_queue_depth` | integer | `64` | How many elements each stream's queue holds. At least 1. |
+| `backpressure_policy` | string | `"block-producer"` | What happens to an element produced for a full queue. Values: `block-producer`, `drop-oldest`, `drop-newest`, `error`. See [When a Queue Is Full](../concepts/backpressure.md#when-a-queue-is-full). |
+
+Both apply to every stream of every flow. A flow overrides them for its own streams, and an edge for its own:
+
+```toml
+[flow.main]
+default_queue_depth = 32
+backpressure = { backpressure_policy = "drop-newest" }
+
+[[flow.main.edges]]
+from = { node = "transform", port = "output" }
+to = { node = "sink", port = "input" }
+queue_depth = 256
+backpressure = { backpressure_policy = "drop-oldest" }
+```
+
+Depth and policy are looked up separately, each taken from the narrowest level that sets it. Backpressure deactivates when a queue has drained to half its capacity, which the manifest does not set.
 
 ### `[runtime.pools]` — Buffer Pool Configuration
 

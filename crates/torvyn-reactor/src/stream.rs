@@ -99,6 +99,10 @@ impl StreamState {
     ///
     /// The initial demand is set to the queue capacity (per Doc 04 §4.2).
     ///
+    /// # Panics
+    /// As [`BoundedQueue::new`] does, if `capacity` is zero or more than there
+    /// is memory for.
+    ///
     /// # COLD PATH — called once per stream during flow setup.
     pub fn new(
         id: StreamId,
@@ -109,16 +113,43 @@ impl StreamState {
         backpressure_policy: BackpressurePolicy,
         low_watermark_ratio: f64,
     ) -> Self {
+        Self::with_queue(
+            id,
+            flow_id,
+            producer,
+            consumer,
+            BoundedQueue::new(capacity),
+            backpressure_policy,
+            low_watermark_ratio,
+        )
+    }
+
+    /// Create a new `StreamState` around a queue that has been allocated.
+    ///
+    /// The initial demand is set to its capacity (per Doc 04 §4.2).
+    ///
+    /// # COLD PATH — called once per stream during flow setup.
+    pub fn with_queue(
+        id: StreamId,
+        flow_id: FlowId,
+        producer: ComponentId,
+        consumer: ComponentId,
+        queue: BoundedQueue<StreamElementRef>,
+        backpressure_policy: BackpressurePolicy,
+        low_watermark_ratio: f64,
+    ) -> Self {
+        // The initial demand grant.
+        let demand = queue.capacity() as u64;
         Self {
             id,
             flow_id,
             producer,
             consumer,
-            queue: BoundedQueue::new(capacity),
+            queue,
             backpressure_policy,
             backpressure: BackpressureState::Normal,
             low_watermark_ratio,
-            demand: capacity as u64, // initial demand grant per Doc 04 §4.2
+            demand,
             producer_complete: false,
             consumer_notified_complete: false,
             next_sequence: 0,
@@ -126,15 +157,28 @@ impl StreamState {
         }
     }
 
-    /// Returns `true` if the producer can produce (has demand and queue space).
+    /// Returns `true` if this stream does not hold its producer back.
+    ///
+    /// Under [`BackpressurePolicy::BlockProducer`] that takes demand and room
+    /// in the queue. Under any other policy the stream never holds its
+    /// producer back: its queue being full is dealt with when an element is
+    /// delivered to it, by discarding one or failing the flow.
     ///
     /// # HOT PATH
     #[inline]
     pub fn producer_can_produce(&self) -> bool {
         !self.producer_complete
-            && self.demand > 0
-            && !self.queue.is_full()
-            && !self.backpressure.is_active()
+            && (!self.backpressure_policy.blocks_producer()
+                || (self.demand > 0 && !self.queue.is_full() && !self.backpressure.is_active()))
+    }
+
+    /// Returns `true` if this stream would discard an element delivered to it
+    /// now: its queue is full, and its policy is to drop the newest.
+    ///
+    /// # HOT PATH
+    #[inline]
+    pub fn discards_arrivals(&self) -> bool {
+        self.queue.is_full() && self.backpressure_policy == BackpressurePolicy::DropNewest
     }
 
     /// Returns `true` if the consumer has elements to consume.
@@ -222,6 +266,63 @@ mod tests {
         let mut s = make_stream(64);
         s.demand = 0;
         assert!(!s.producer_can_produce());
+    }
+
+    fn full_stream(policy: BackpressurePolicy) -> StreamState {
+        let mut s = make_stream(2);
+        s.backpressure_policy = policy;
+        for sequence in 0..2 {
+            let pushed = s.queue.push(StreamElementRef {
+                sequence,
+                origin_sequence: sequence,
+                buffer_handle: BufferHandle::new(torvyn_types::ResourceId::new(0, 0)),
+                meta: ElementMeta::new(sequence, 0, String::new()),
+                enqueued_at: Instant::now(),
+            });
+            assert!(matches!(pushed, crate::queue::PushResult::Ok));
+        }
+        s.demand = 0;
+        s
+    }
+
+    /// Being full, being out of demand, and being under backpressure each
+    /// hold a producer back, but only from a stream whose policy is to block.
+    #[test]
+    fn test_only_a_blocking_stream_holds_its_producer_back() {
+        for policy in BackpressurePolicy::ALL {
+            let blocks = policy == BackpressurePolicy::BlockProducer;
+            assert_eq!(
+                full_stream(policy).producer_can_produce(),
+                !blocks,
+                "{policy:?}"
+            );
+
+            let mut active = make_stream(2);
+            active.backpressure_policy = policy;
+            assert!(active.producer_can_produce(), "{policy:?}");
+            assert!(active.backpressure.try_activate());
+            assert_eq!(active.producer_can_produce(), !blocks, "{policy:?}");
+
+            // A producer that has finished produces nothing, for any policy.
+            let mut finished = make_stream(2);
+            finished.backpressure_policy = policy;
+            finished.producer_complete = true;
+            assert!(!finished.producer_can_produce(), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn test_only_a_full_stream_that_drops_the_newest_discards_arrivals() {
+        for policy in BackpressurePolicy::ALL {
+            let mut s = full_stream(policy);
+            assert_eq!(
+                s.discards_arrivals(),
+                policy == BackpressurePolicy::DropNewest,
+                "{policy:?}"
+            );
+            assert!(s.queue.pop().is_some());
+            assert!(!s.discards_arrivals(), "{policy:?} with room");
+        }
     }
 
     #[test]

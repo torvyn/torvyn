@@ -46,6 +46,18 @@ pub enum CancellationReason {
         /// Details about the exhaustion.
         detail: String,
     },
+    /// An element was produced for a stream whose queue was full, and the
+    /// stream's policy makes that a failure ([`BackpressurePolicy::Error`]).
+    ///
+    /// [`BackpressurePolicy::Error`]: torvyn_types::BackpressurePolicy::Error
+    QueueOverflow {
+        /// The component that produced the element.
+        producer: ComponentId,
+        /// The component that had fallen behind.
+        consumer: ComponentId,
+        /// How many elements the queue between them holds.
+        capacity: usize,
+    },
     /// The source signaled completion (graceful).
     SourceComplete,
     /// The flow was told to stop, and could not deliver everything it had in
@@ -83,6 +95,18 @@ impl std::fmt::Display for CancellationReason {
             }
             CancellationReason::ResourceExhaustion { detail } => {
                 write!(f, "resource exhaustion: {detail}")
+            }
+            CancellationReason::QueueOverflow {
+                producer,
+                consumer,
+                capacity,
+            } => {
+                write!(
+                    f,
+                    "{producer} produced an element for {consumer} while the queue between \
+                     them was full ({capacity} elements), and its backpressure policy is \
+                     `error`"
+                )
             }
             CancellationReason::SourceComplete => write!(f, "source completed"),
             CancellationReason::DrainTimeout { timeout, discarded } => {
@@ -339,6 +363,10 @@ mod tests {
             undelivered.contains("12 element(s)") && undelivered.contains("5s"),
             "{undelivered}"
         );
+        let overflow = overflow().to_string();
+        for part in ["component-1", "component-2", "full", "16", "`error`"] {
+            assert!(overflow.contains(part), "{overflow:?} should say {part:?}");
+        }
     }
 
     #[tokio::test]
@@ -354,6 +382,14 @@ mod tests {
         cancel.cancel(CancellationReason::OperatorRequest);
         let result = handle.await.unwrap();
         assert!(result);
+    }
+
+    fn overflow() -> CancellationReason {
+        CancellationReason::QueueOverflow {
+            producer: ComponentId::new(1),
+            consumer: ComponentId::new(2),
+            capacity: 16,
+        }
     }
 
     fn sink_failure() -> CancellationReason {
@@ -372,6 +408,7 @@ mod tests {
         }
         .is_failure());
         assert!(sink_failure().is_failure());
+        assert!(overflow().is_failure());
         assert!(CancellationReason::ResourceExhaustion {
             detail: "fuel".into()
         }

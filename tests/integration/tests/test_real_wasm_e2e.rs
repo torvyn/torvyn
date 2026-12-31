@@ -1823,6 +1823,162 @@ async fn a_real_sink_that_answers_pause_is_held_back_and_still_gets_every_elemen
 }
 
 // ===========================================================================
+// What a full queue does
+// ===========================================================================
+//
+// A manifest can say what happens to an element produced for a full queue.
+// Whatever it said, the runtime held the source back.
+
+/// An endless source feeding a sink that answers every push with `pause`,
+/// run on a host whose `[runtime.backpressure]` gives every queue two places
+/// and the policy named. The edge itself says nothing about its queue.
+async fn host_with_an_overrun_sink(
+    policy: torvyn_types::BackpressurePolicy,
+) -> (torvyn_host::TorvynHost, torvyn_types::FlowId) {
+    use torvyn_config::{BackpressureConfig, RuntimeConfig};
+
+    let mut flow = source_to_sink_flow(u64::MAX, 1, "{\"pause_every\":1}".to_owned());
+    flow.edges[0].queue_depth = None;
+    let mut host = torvyn_host::HostBuilder::new()
+        .with_runtime_config(RuntimeConfig {
+            backpressure: BackpressureConfig {
+                default_queue_depth: 2,
+                backpressure_policy: policy.name().to_owned(),
+            },
+            ..RuntimeConfig::default()
+        })
+        .with_flow_definition("overrun", flow)
+        .build()
+        .await
+        .expect("host must build");
+    let flow_id = host.start_flow("overrun").await.expect("flow must start");
+    (host, flow_id)
+}
+
+/// A queue that drops lets a real source run on while its sink is paused,
+/// counts every element it discards, and gives back its buffer at once: a
+/// flow that sheds load for hours must not hold on to what it has shed.
+#[tokio::test]
+async fn a_queue_that_drops_never_holds_a_real_source_back_and_frees_what_it_drops() {
+    use torvyn_types::BackpressurePolicy;
+
+    const DROPS: u64 = 500;
+
+    for policy in [
+        BackpressurePolicy::DropOldest,
+        BackpressurePolicy::DropNewest,
+    ] {
+        let (mut host, flow_id) = host_with_an_overrun_sink(policy).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let dropped = host
+                .observability()
+                .snapshot(flow_id)
+                .map_or(0, |snapshot| snapshot.elements_dropped());
+            if dropped >= DROPS {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{policy:?}: only {dropped} elements dropped, in state {:?}",
+                host.flow_state(flow_id).await
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Two elements are queued, and at any moment one more is being
+        // produced and one consumed.
+        let live = host.engine().resource_manager().live_resource_count();
+        assert!(
+            live <= 4,
+            "{policy:?}: {live} buffers held after at least {DROPS} drops"
+        );
+        assert_eq!(
+            host.flow_state(flow_id).await.expect("state"),
+            FlowState::Running,
+            "{policy:?}: dropping is not a failure"
+        );
+
+        host.shutdown().await.expect("the flow must stop in time");
+        assert_eq!(
+            host.flow_state(flow_id).await.expect("state"),
+            FlowState::Cancelled,
+            "{policy:?}"
+        );
+        let snapshot = host
+            .observability()
+            .snapshot(flow_id)
+            .expect("the flow's metrics");
+        let [stream] = snapshot.streams.as_slice() else {
+            panic!("one edge, one stream: {:?}", snapshot.streams);
+        };
+        // Every element is accounted for: the sink got it, or it was dropped.
+        assert_eq!(
+            snapshot.elements_delivered + stream.elements_dropped,
+            snapshot.elements_total,
+            "{policy:?}: {stream:?}"
+        );
+        // One dropped is not read by anything: each element is written once,
+        // and only those delivered are read.
+        assert_eq!(
+            snapshot.copies_total,
+            snapshot.elements_total + snapshot.elements_delivered,
+            "{policy:?}"
+        );
+        assert_eq!(stream.queue_depth_peak, 2, "{policy:?}");
+        assert_eq!(stream.backpressure_events, 0, "{policy:?}");
+        assert_eq!(snapshot.errors_total, 0, "{policy:?}");
+        assert_eq!(
+            host.engine().resource_manager().live_resource_count(),
+            0,
+            "{policy:?}: buffers outlived their flow"
+        );
+    }
+}
+
+/// Under the `error` policy, the same pipeline fails as soon as its source
+/// gets ahead, and the outcome says which queue overflowed.
+#[tokio::test]
+async fn a_queue_that_may_not_overflow_fails_a_real_flow_when_it_does() {
+    use torvyn_host::CancellationReason;
+    use torvyn_types::BackpressurePolicy;
+
+    let (mut host, flow_id) = host_with_an_overrun_sink(BackpressurePolicy::Error).await;
+    tokio::time::timeout(Duration::from_secs(60), host.wait_for_all_flows())
+        .await
+        .expect("an endless source must be stopped by the overflow");
+
+    let outcome = host.flow_outcome(flow_id).await.expect("outcome");
+    assert_eq!(outcome.state, FlowState::Failed, "{outcome}");
+    let records = host.list_flows().await;
+    let stage = |name: &str| {
+        records[0]
+            .stages
+            .iter()
+            .find(|stage| stage.name == name)
+            .unwrap_or_else(|| panic!("no stage {name}: {records:?}"))
+            .component_id
+    };
+    assert_eq!(
+        outcome.reason,
+        Some(CancellationReason::QueueOverflow {
+            producer: stage("source"),
+            consumer: stage("sink"),
+            capacity: 2,
+        })
+    );
+
+    let snapshot = host
+        .observability()
+        .snapshot(flow_id)
+        .expect("the flow's metrics");
+    assert_eq!(snapshot.elements_dropped(), 0, "refused is not dropped");
+    host.shutdown().await.expect("nothing left to stop");
+    assert_eq!(host.engine().resource_manager().live_resource_count(), 0);
+}
+
+// ===========================================================================
 // Network capabilities
 // ===========================================================================
 //

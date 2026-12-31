@@ -51,7 +51,8 @@ pub use error::{
 
 // --- Domain enums ---
 pub use enums::{
-    BackpressurePolicy, BackpressureSignal, ComponentRole, CopyReason, ObservabilityLevel, Severity,
+    BackpressurePolicy, BackpressureSignal, ComponentRole, CopyReason, ObservabilityLevel,
+    Severity, UnknownBackpressurePolicy,
 };
 
 // --- State machines ---

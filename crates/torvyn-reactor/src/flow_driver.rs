@@ -7,12 +7,11 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
-use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
 use torvyn_types::{
-    BackpressureSignal, ComponentId, ComponentRole, ElementMeta, EventSink, FlowId, FlowState,
-    InvocationStatus, ProcessError, StreamId,
+    BackpressurePolicy, BackpressureSignal, BufferHandle, ComponentId, ComponentRole, ElementMeta,
+    EventSink, FlowId, FlowState, InvocationStatus, ProcessError, StreamId,
 };
 
 use torvyn_engine::{
@@ -142,6 +141,16 @@ fn cancellation_reason(error: &FlowError, executing: ComponentId) -> Cancellatio
         }
         FlowError::ResourceExhausted { detail } => CancellationReason::ResourceExhaustion {
             detail: detail.clone(),
+        },
+        FlowError::QueueOverflow {
+            producer,
+            consumer,
+            capacity,
+            ..
+        } => CancellationReason::QueueOverflow {
+            producer: *producer,
+            consumer: *consumer,
+            capacity: *capacity,
         },
         FlowError::DrainTimeout { .. } | FlowError::Internal(_) => {
             CancellationReason::DownstreamError {
@@ -364,20 +373,33 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
 
         info!(flow_id = %self.flow_id, "flow started");
 
-        // Set up optional flow deadline.
-        let deadline_sleep = match self.timeouts.flow_deadline {
-            Some(d) => Box::pin(sleep(d))
-                as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-            None => Box::pin(std::future::pending())
-                as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-        };
-        tokio::pin!(deadline_sleep);
+        // When the flow must have ended by, if it has a deadline. One too far
+        // off for the clock to represent is none.
+        let deadline = self
+            .timeouts
+            .flow_deadline
+            .and_then(|limit| tokio::time::Instant::now().checked_add(limit));
 
         // === Main processing loop ===
         loop {
             // 1. Check cancellation.
             if self.cancellation.is_cancelled() {
                 debug!(flow_id = %self.flow_id, "cancellation detected");
+                break;
+            }
+
+            // The deadline is looked at here, and not only while the flow
+            // waits, because a flow need never wait: one that keeps up always
+            // has a stage ready, and so does one whose full queues drop.
+            if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                let elapsed = start_instant.elapsed();
+                error!(
+                    flow_id = %self.flow_id,
+                    elapsed = ?elapsed,
+                    "flow deadline exceeded"
+                );
+                self.cancellation
+                    .cancel(CancellationReason::Timeout { elapsed });
                 break;
             }
 
@@ -459,24 +481,16 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
 
                     // Wait for something to happen. With a sink paused,
                     // nothing can until its pause ends: no stage is ready,
-                    // and only the driver runs components.
-                    let wake_at = self
+                    // and only the driver runs components. The deadline can
+                    // pass meanwhile.
+                    let resume_at = self
                         .sink_pauses
                         .earliest()
                         .unwrap_or_else(|| tokio::time::Instant::now() + IDLE_POLL);
+                    let wake_at = deadline.map_or(resume_at, |at| at.min(resume_at));
                     tokio::select! {
                         _ = self.cancellation.cancelled() => {
                             debug!(flow_id = %self.flow_id, "cancelled while waiting");
-                            break;
-                        }
-                        _ = &mut deadline_sleep => {
-                            let elapsed = self.started_at.unwrap().elapsed();
-                            error!(
-                                flow_id = %self.flow_id,
-                                elapsed = ?elapsed,
-                                "flow deadline exceeded"
-                            );
-                            self.cancellation.cancel(CancellationReason::Timeout { elapsed });
                             break;
                         }
                         // In a real implementation, we'd wait on a Notify
@@ -915,12 +929,11 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     /// outlives every consumer but the last; without that, the first branch
     /// to consume it would free it while the others had yet to read it.
     ///
-    /// The scheduler selects a producer only when every one of its output
-    /// streams can accept an element, so delivery should never find a full
-    /// queue. It checks anyway, before touching any stream, and fails the
-    /// flow if it does: a partial delivery would leave branches disagreeing
-    /// about what the stage produced, and an element dropped without a word
-    /// is precisely the failure this exists to prevent.
+    /// A stream whose queue is full deals with the element as its policy
+    /// says. One that drops the oldest makes room for it; one that drops the
+    /// newest passes it by, and it is shared among the others alone; one for
+    /// which that is an error fails the flow, before any stream is touched, so
+    /// that no branch has an element another was refused.
     ///
     /// # HOT PATH — once per element a source or processor emits.
     fn deliver_to_all_outputs(
@@ -929,25 +942,46 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         element: StreamElementRef,
     ) -> Result<(), FlowError> {
         let outputs = &self.stream_index.outputs[stage_idx];
-        let Some((&last, rest)) = outputs.split_last() else {
+        if outputs.is_empty() {
             return Err(FlowError::Internal(format!(
                 "stage {stage_idx} emitted an element but feeds no stream"
             )));
-        };
-
-        if let Some(&full) = outputs.iter().find(|&&si| self.streams[si].queue.is_full()) {
-            return Err(Self::overrun(self.streams[full].id, stage_idx));
         }
 
-        if !rest.is_empty() {
-            let consumers = u32::try_from(outputs.len())
+        let takers = match self.admit(stage_idx, outputs) {
+            Ok(takers) => takers,
+            Err(refused) => {
+                self.release_discarded(stage_idx, element.buffer_handle)?;
+                return Err(refused);
+            }
+        };
+
+        // The last stream to queue the element is given it outright, and any
+        // before it a clone, so that the common case of one stream clones
+        // nothing.
+        let Some(last) = outputs
+            .iter()
+            .rposition(|&si| !self.streams[si].discards_arrivals())
+        else {
+            for &si in outputs {
+                Self::record_drop(
+                    &mut self.streams[si],
+                    &self.event_sink,
+                    self.flow_id,
+                    element.sequence,
+                );
+            }
+            return self.release_discarded(stage_idx, element.buffer_handle);
+        };
+
+        if takers > 1 {
+            let consumers = u32::try_from(takers)
                 .ok()
                 .and_then(NonZeroU32::new)
                 .ok_or_else(|| {
                     FlowError::Internal(format!(
-                        "stage {stage_idx} feeds {} streams, more than one buffer can be \
-                         shared across",
-                        outputs.len()
+                        "stage {stage_idx} feeds {takers} streams, more than one buffer can \
+                         be shared across"
                     ))
                 })?;
             self.invoker
@@ -960,20 +994,104 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                 })?;
         }
 
-        for &si in rest {
-            Self::enqueue(
-                &mut self.streams[si],
-                &self.event_sink,
-                self.flow_id,
-                element.clone(),
-            )?;
+        for (position, &si) in outputs.iter().enumerate() {
+            if position == last {
+                continue;
+            }
+            let stream = &mut self.streams[si];
+            if stream.discards_arrivals() {
+                Self::record_drop(stream, &self.event_sink, self.flow_id, element.sequence);
+                continue;
+            }
+            let evicted = Self::enqueue(stream, &self.event_sink, self.flow_id, element.clone())?;
+            if let Some(payload) = evicted {
+                self.release_discarded(stage_idx, payload)?;
+            }
         }
-        Self::enqueue(
-            &mut self.streams[last],
+        let evicted = Self::enqueue(
+            &mut self.streams[outputs[last]],
             &self.event_sink,
             self.flow_id,
             element,
-        )
+        )?;
+        match evicted {
+            Some(payload) => self.release_discarded(stage_idx, payload),
+            None => Ok(()),
+        }
+    }
+
+    /// Check that an element stage `stage_idx` emitted can be delivered to
+    /// every stream in `targets`, and count those that will queue it. The
+    /// rest, being full, will discard it.
+    ///
+    /// Called before any stream is touched, so that an element is delivered
+    /// to all of its streams or, if one of them makes it an error, to none.
+    ///
+    /// # Errors
+    /// - [`FlowError::QueueOverflow`] if a full stream's policy is
+    ///   [`BackpressurePolicy::Error`].
+    /// - [`FlowError::Internal`] if a full stream's policy is
+    ///   [`BackpressurePolicy::BlockProducer`]. The scheduler does not select
+    ///   the producer of such a stream, so this is a bug in the reactor. It is
+    ///   reported because the alternative is an element dropped without a
+    ///   word.
+    ///
+    /// # HOT PATH — once per element a source or processor emits.
+    #[inline]
+    fn admit(&self, stage_idx: usize, targets: &[usize]) -> Result<usize, FlowError> {
+        let mut takers = 0;
+        for &si in targets {
+            let stream = &self.streams[si];
+            if !stream.queue.is_full() {
+                takers += 1;
+                continue;
+            }
+            match stream.backpressure_policy {
+                BackpressurePolicy::DropOldest => takers += 1,
+                BackpressurePolicy::DropNewest => {}
+                BackpressurePolicy::Error => {
+                    return Err(FlowError::QueueOverflow {
+                        stream: stream.id,
+                        producer: stream.producer,
+                        consumer: stream.consumer,
+                        capacity: stream.queue.capacity(),
+                    })
+                }
+                BackpressurePolicy::BlockProducer => {
+                    return Err(Self::overrun(stream.id, stage_idx))
+                }
+            }
+        }
+        Ok(takers)
+    }
+
+    /// Release the buffer of an element that stage `stage_idx` emitted and a
+    /// stream discarded.
+    ///
+    /// A consumer releases its input when its call returns, and a discarded
+    /// element has no consumer. Without this its buffer would be held until
+    /// the flow ended, and a flow that sheds load for hours would hold every
+    /// element it had shed.
+    ///
+    /// # HOT PATH — once per discarded element.
+    #[inline]
+    fn release_discarded(&self, stage_idx: usize, payload: BufferHandle) -> Result<(), FlowError> {
+        self.invoker
+            .release_payload(&self.instances[stage_idx], payload)
+            .map_err(|e| {
+                FlowError::Internal(format!(
+                    "could not release an element of stage {stage_idx} that was discarded: {e}"
+                ))
+            })
+    }
+
+    /// Count an element `stream` discarded because its queue was full.
+    ///
+    /// # HOT PATH — once per discarded element.
+    #[inline]
+    fn record_drop(stream: &mut StreamState, event_sink: &E, flow_id: FlowId, sequence: u64) {
+        stream.metrics.record_drop();
+        event_sink.record_element_dropped(flow_id, stream.id, sequence);
     }
 
     /// Deliver a router's elements by position: element `i` to the stage's
@@ -984,6 +1102,9 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     /// elements than its stage has streams has broken that contract, and the
     /// flow fails naming it — the elements without a stream used to be
     /// dropped without a word.
+    ///
+    /// A full stream deals with its element as its policy says, as when a
+    /// stage's output goes to all of its streams.
     ///
     /// # HOT PATH — once per routing decision.
     fn route_by_position(
@@ -1007,15 +1128,24 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         }
 
         let targets = &self.stream_index.outputs[stage_idx][..outputs.len()];
-        if let Some(&full) = targets.iter().find(|&&si| self.streams[si].queue.is_full()) {
-            return Err(Self::overrun(self.streams[full].id, stage_idx));
+        if let Err(refused) = self.admit(stage_idx, targets) {
+            for output in outputs {
+                self.release_discarded(stage_idx, output.payload)?;
+            }
+            return Err(refused);
         }
 
         for (position, output) in outputs.into_iter().enumerate() {
             let si = self.stream_index.outputs[stage_idx][position];
             let sequence = self.take_sequence();
-            Self::enqueue(
-                &mut self.streams[si],
+            let stream = &mut self.streams[si];
+            if stream.discards_arrivals() {
+                Self::record_drop(stream, &self.event_sink, self.flow_id, sequence);
+                self.release_discarded(stage_idx, output.payload)?;
+                continue;
+            }
+            let evicted = Self::enqueue(
+                stream,
                 &self.event_sink,
                 self.flow_id,
                 StreamElementRef {
@@ -1026,12 +1156,20 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
                     enqueued_at: Instant::now(),
                 },
             )?;
+            if let Some(payload) = evicted {
+                self.release_discarded(stage_idx, payload)?;
+            }
         }
         Ok(())
     }
 
     /// Append `element` to `stream`, spending one of its demand credits, and
     /// record the transfer.
+    ///
+    /// If the queue is full and the stream's policy is to drop the oldest, the
+    /// element that has waited longest makes way. It is counted as dropped,
+    /// and its buffer returned for the caller to release. Its demand credit
+    /// passes to the element that takes its place.
     ///
     /// # HOT PATH — once per element per stream it is delivered to.
     #[inline]
@@ -1040,29 +1178,43 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         event_sink: &E,
         flow_id: FlowId,
         element: StreamElementRef,
-    ) -> Result<(), FlowError> {
+    ) -> Result<Option<BufferHandle>, FlowError> {
         let sequence = element.sequence;
-        let PushResult::Ok = stream.queue.push(element) else {
-            return Err(FlowError::Internal(format!(
-                "stream {} had no room for an element it was delivered",
-                stream.id
-            )));
+        let evicted = match stream
+            .queue
+            .push_with_policy(element, stream.backpressure_policy)
+        {
+            PushResult::Ok => {
+                consume_demand(stream);
+                None
+            }
+            PushResult::DroppedOldest(oldest) => {
+                Self::record_drop(stream, event_sink, flow_id, oldest.sequence);
+                Some(oldest.buffer_handle)
+            }
+            // `admit` has refused the element, or the caller passed the
+            // stream by.
+            PushResult::Full(_) | PushResult::DroppedNewest(_) => {
+                return Err(FlowError::Internal(format!(
+                    "stream {} had no room for an element it was delivered",
+                    stream.id
+                )))
+            }
         };
-        consume_demand(stream);
         let depth = stream.queue.len() as u32;
         stream.metrics.record_enqueue(depth);
         event_sink.record_element_transfer(flow_id, stream.id, sequence, depth);
-        Ok(())
+        Ok(evicted)
     }
 
-    /// The error for a stage selected to run while one of its outputs was
-    /// full — an invariant the scheduler is meant to uphold.
+    /// The error for a stage selected to run while an output that holds it
+    /// back was full — an invariant the scheduler is meant to uphold.
     ///
     /// # COLD PATH
     fn overrun(stream: StreamId, stage_idx: usize) -> FlowError {
         FlowError::Internal(format!(
             "stream {stream} was full when stage {stage_idx} emitted into it; a stage \
-             is scheduled only when every stream it feeds has room"
+             is scheduled only when every stream that blocks it has room"
         ))
     }
 
@@ -1179,6 +1331,11 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
     ///
     /// Returns the index of every stream whose backpressure state changed.
     ///
+    /// Backpressure is a stream holding its producer back. A stream that
+    /// drops, or fails the flow, does not: its producer runs on however full
+    /// its queue is, so it has no transitions, and its source is not asked to
+    /// pause on its account.
+    ///
     /// # HOT PATH
     fn check_backpressure_all(&mut self) -> Vec<usize> {
         // Which streams changed state. Collected rather than acted on in
@@ -1187,6 +1344,9 @@ impl<I: ComponentInvoker, E: EventSink> FlowDriver<I, E> {
         let mut transitions = Vec::new();
 
         for (stream_idx, stream) in self.streams.iter_mut().enumerate() {
+            if !stream.backpressure_policy.blocks_producer() {
+                continue;
+            }
             let queue_len = stream.queue.len();
             let capacity = stream.queue.capacity();
             let low_wm = stream.low_watermark_depth();
@@ -1456,10 +1616,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use torvyn_engine::{ComponentInstance, OutputElement};
-    use torvyn_types::{
-        BackpressurePolicy, BackpressureSignal, BufferHandle, ComponentRole, NoopEventSink,
-        ObservabilityLevel, ResourceId,
-    };
+    use torvyn_types::{NoopEventSink, ObservabilityLevel, ResourceId};
 
     // -- Test invoker that doesn't need private fields --
 
@@ -1752,6 +1909,15 @@ mod tests {
             _producer: &ComponentInstance,
             _payload: BufferHandle,
             _consumers: std::num::NonZeroU32,
+        ) -> Result<(), ProcessError> {
+            Ok(())
+        }
+
+        /// Nor is there anything to release.
+        fn release_payload(
+            &self,
+            _producer: &ComponentInstance,
+            _payload: BufferHandle,
         ) -> Result<(), ProcessError> {
             Ok(())
         }
@@ -2364,6 +2530,27 @@ mod tests {
             }
             other => panic!("expected DownstreamError, got {other:?}"),
         }
+
+        // A full queue is its own reason too: it is between two components,
+        // and neither of them returned an error.
+        let (producer, consumer) = (ComponentId::new(1), ComponentId::new(2));
+        let reason = cancellation_reason(
+            &FlowError::QueueOverflow {
+                stream: StreamId::new(0),
+                producer,
+                consumer,
+                capacity: 16,
+            },
+            executing,
+        );
+        assert_eq!(
+            reason,
+            CancellationReason::QueueOverflow {
+                producer,
+                consumer,
+                capacity: 16,
+            }
+        );
 
         // Resource exhaustion is its own reason, not a component's fault.
         let reason = cancellation_reason(

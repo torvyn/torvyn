@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::time::Duration;
-use torvyn_types::{ComponentId, ProcessError, ProcessErrorKind};
+use torvyn_types::{ComponentId, ProcessError, ProcessErrorKind, StreamId};
 
 // ---------------------------------------------------------------------------
 // FlowCreationError
@@ -38,6 +38,17 @@ pub enum FlowCreationError {
     },
     /// The reactor is shutting down and cannot accept new flows.
     ReactorShuttingDown,
+    /// There is not the memory for one of the flow's queues. A queue is
+    /// allocated in full, for as many elements as it can hold, when its flow
+    /// is created.
+    QueueTooLarge {
+        /// The component that would produce into the queue.
+        producer: ComponentId,
+        /// The component that would consume from it.
+        consumer: ComponentId,
+        /// How many elements it was to hold.
+        capacity: usize,
+    },
     /// An internal error occurred during flow creation.
     Internal(String),
 }
@@ -81,6 +92,17 @@ impl fmt::Display for FlowCreationError {
                     f,
                     "[E0414] Reactor is shutting down; cannot create new flows. \
                      Wait for shutdown to complete before restarting."
+                )
+            }
+            FlowCreationError::QueueTooLarge {
+                producer,
+                consumer,
+                capacity,
+            } => {
+                write!(
+                    f,
+                    "[E0415] There is not the memory for a queue of {capacity} elements from \
+                     '{producer}' to '{consumer}'. Reduce its queue depth."
                 )
             }
             FlowCreationError::Internal(msg) => {
@@ -133,6 +155,20 @@ pub enum FlowError {
         /// The configured drain timeout.
         timeout: Duration,
     },
+    /// An element was produced for a queue that was full, under the policy
+    /// that makes that an error ([`BackpressurePolicy::Error`]).
+    ///
+    /// [`BackpressurePolicy::Error`]: torvyn_types::BackpressurePolicy::Error
+    QueueOverflow {
+        /// The stream whose queue was full.
+        stream: StreamId,
+        /// The component that produced the element.
+        producer: ComponentId,
+        /// The component that had fallen behind.
+        consumer: ComponentId,
+        /// How many elements the queue holds.
+        capacity: usize,
+    },
     /// An internal reactor error (bug).
     Internal(String),
 }
@@ -155,7 +191,8 @@ impl FlowError {
     ///
     /// A component's error carries its own category; the reactor's own
     /// failures are internal to the runtime, except a component invocation
-    /// timeout, which is the deadline the component missed.
+    /// timeout, which is the deadline the component missed, and a queue
+    /// overflow, which is room downstream that was not available.
     ///
     /// Every error used to be recorded as `Internal` regardless of what the
     /// component returned, which made the five-variant error model
@@ -170,6 +207,7 @@ impl FlowError {
             FlowError::ComponentTimeout { .. } | FlowError::DeadlineExceeded { .. } => {
                 ProcessErrorKind::DeadlineExceeded
             }
+            FlowError::QueueOverflow { .. } => ProcessErrorKind::Unavailable,
             FlowError::ResourceExhausted { .. }
             | FlowError::DrainTimeout { .. }
             | FlowError::Internal(_) => ProcessErrorKind::Internal,
@@ -210,6 +248,19 @@ impl fmt::Display for FlowError {
                     "[E0424] Drain phase timed out after {timeout:?}. \
                      Remaining elements were discarded. Increase drain timeout \
                      or investigate slow consumer components."
+                )
+            }
+            FlowError::QueueOverflow {
+                stream,
+                producer,
+                consumer,
+                capacity,
+            } => {
+                write!(
+                    f,
+                    "[E0425] '{producer}' produced an element for a full queue: {stream}, to \
+                     '{consumer}', holds {capacity}, and its backpressure policy is `error`. \
+                     Increase its queue depth, or choose a policy that blocks or drops."
                 )
             }
             FlowError::Internal(msg) => {
@@ -299,6 +350,19 @@ mod tests {
     }
 
     #[test]
+    fn test_flow_creation_error_queue_too_large_display() {
+        let msg = FlowCreationError::QueueTooLarge {
+            producer: ComponentId::new(1),
+            consumer: ComponentId::new(2),
+            capacity: 123_456,
+        }
+        .to_string();
+        for part in ["E0415", "123456", "component-1", "component-2", "depth"] {
+            assert!(msg.contains(part), "{msg:?} should say {part:?}");
+        }
+    }
+
+    #[test]
     fn test_flow_error_deadline_display() {
         let err = FlowError::DeadlineExceeded {
             deadline: Duration::from_secs(30),
@@ -318,6 +382,31 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("E0422"));
         assert!(msg.contains("component-5"));
+    }
+
+    #[test]
+    fn test_flow_error_queue_overflow_says_which_queue_and_what_to_do() {
+        let err = FlowError::QueueOverflow {
+            stream: StreamId::new(3),
+            producer: ComponentId::new(5),
+            consumer: ComponentId::new(6),
+            capacity: 16,
+        };
+        let msg = format!("{err}");
+        for part in [
+            "E0425",
+            "stream-3",
+            "component-5",
+            "component-6",
+            "16",
+            "`error`",
+            "queue depth",
+        ] {
+            assert!(msg.contains(part), "{msg:?} should say {part:?}");
+        }
+        // Room downstream was not available. No component returned this.
+        assert_eq!(err.kind(), ProcessErrorKind::Unavailable);
+        assert_eq!(err.component(), None);
     }
 
     #[test]

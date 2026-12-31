@@ -1241,11 +1241,8 @@ fn a_sink_that_answers_pause_holds_its_pipeline_back() {
     );
 
     // The same pipeline, with the sink pausing.
-    std::fs::write(
-        &manifest_path,
-        manifest.replacen(sink_node, &format!("{sink_node}\nconfig = \"pause\""), 1),
-    )
-    .expect("write manifest");
+    let pausing = manifest.replacen(sink_node, &format!("{sink_node}\nconfig = \"pause\""), 1);
+    std::fs::write(&manifest_path, &pausing).expect("write manifest");
     let (printed, queue) = bench_sink_queue(&project);
     assert_eq!(queue.capacity, 2);
     assert_eq!(
@@ -1258,6 +1255,198 @@ fn a_sink_that_answers_pause_holds_its_pipeline_back() {
     );
     // And the pauses lost and reordered nothing.
     assert_eq!(printed, control_printed);
+
+    a_full_queue_does_what_the_manifest_says(
+        &project,
+        &pausing.replacen(&format!("{to_sink}\nqueue_depth = 2"), to_sink, 1),
+        &control_printed,
+    );
+}
+
+/// The rest of [`a_sink_that_answers_pause_holds_its_pipeline_back`], on the
+/// components it has built: what happens in front of the pausing sink is
+/// decided by the manifest, at whichever level it says so.
+///
+/// Every level but the edge's `queue_depth` was parsed, checked and dropped.
+/// A manifest that asked for the oldest element to make way, or gave every
+/// queue a depth in one place, ran with 64 elements and a blocked producer.
+///
+/// `manifest` says nothing about queues. `everything` is what the sink prints
+/// when nothing is lost.
+fn a_full_queue_does_what_the_manifest_says(
+    project: &std::path::Path,
+    manifest: &str,
+    everything: &[String],
+) {
+    let manifest_path = project.join("Torvyn.toml");
+    let edge = "to = { node = \"sink\", port = \"input\" }";
+    let flow = "[flow.main]\n";
+    assert_eq!(manifest.matches(edge).count(), 1, "{manifest}");
+    assert_eq!(manifest.matches(flow).count(), 1, "{manifest}");
+    let with = |runtime: &str, flow_lines: &str, edge_lines: &str| {
+        let manifest = manifest
+            .replacen(flow, &format!("{flow}{flow_lines}\n"), 1)
+            .replacen(edge, &format!("{edge}\n{edge_lines}"), 1);
+        std::fs::write(
+            &manifest_path,
+            format!("{manifest}\n[runtime.backpressure]\n{runtime}\n"),
+        )
+        .expect("write manifest");
+    };
+
+    // The runtime's settings reach a queue that nothing narrower mentions.
+    // What the sink missed made way for what came after it, so it ends on the
+    // last three elements there were.
+    with(
+        "default_queue_depth = 3\nbackpressure_policy = \"drop-oldest\"",
+        "",
+        "",
+    );
+    let (printed, queue) = run_and_report_drops(project);
+    assert_eq!(
+        (queue.capacity, queue.policy.as_str()),
+        (3, "drop-oldest"),
+        "{queue:?}"
+    );
+    assert_eq!(printed.first(), everything.first());
+    assert!(
+        printed.ends_with(&everything[everything.len() - 3..]),
+        "the newest elements must survive: {printed:?}"
+    );
+
+    // The flow's settings come before the runtime's. What arrived while the
+    // queue was full went no further, so the first elements to be queued are
+    // the ones delivered.
+    with(
+        "default_queue_depth = 3\nbackpressure_policy = \"drop-oldest\"",
+        "default_queue_depth = 5\nbackpressure = { backpressure_policy = \"drop-newest\" }",
+        "",
+    );
+    let (printed, queue) = run_and_report_drops(project);
+    assert_eq!(
+        (queue.capacity, queue.policy.as_str()),
+        (5, "drop-newest"),
+        "{queue:?}"
+    );
+    assert!(
+        printed.starts_with(&everything[..6]),
+        "the elements queued first must survive: {printed:?}"
+    );
+
+    // The edge's come before both. Overflowing this queue is an error: the
+    // run fails, and says which queue it was.
+    with(
+        "backpressure_policy = \"drop-oldest\"",
+        "default_queue_depth = 5",
+        "queue_depth = 2\nbackpressure = { backpressure_policy = \"error\" }",
+    );
+    Command::cargo_bin("torvyn")
+        .unwrap()
+        .args(["run"])
+        .current_dir(project)
+        .timeout(BUILD_TIMEOUT)
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("component \"transform\" produced an element")
+                .and(predicate::str::contains("component \"sink\""))
+                .and(predicate::str::contains("(2 elements)")),
+        );
+}
+
+/// The queue in front of the sink, as `bench` reports one that drops.
+#[derive(Debug)]
+struct DroppingQueue {
+    capacity: u64,
+    policy: String,
+}
+
+/// Run and benchmark a project whose sink's queue drops, check that both
+/// commands account for every element, and return what the sink printed and
+/// how the queue was set up.
+fn run_and_report_drops(project: &std::path::Path) -> (Vec<String>, DroppingQueue) {
+    let command = |args: &[&str]| {
+        let output = Command::cargo_bin("torvyn")
+            .unwrap()
+            .args(args)
+            .current_dir(project)
+            .timeout(BUILD_TIMEOUT)
+            .assert()
+            .success();
+        (
+            String::from_utf8_lossy(&output.get_output().stdout).into_owned(),
+            String::from_utf8_lossy(&output.get_output().stderr).into_owned(),
+        )
+    };
+    let count = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .unwrap_or_else(|| panic!("not a count: {value}"))
+    };
+
+    // `run` says how many were dropped, in the JSON and in the summary.
+    let (stdout, _) = command(&["--format", "json", "run"]);
+    let data = &json_document(&stdout)["data"];
+    let dropped = count(&data["elements_dropped"]);
+    assert!(dropped > 0, "nothing was dropped: {data}");
+    assert_eq!(
+        count(&data["elements_delivered"]) + dropped,
+        count(&data["elements_processed"]),
+        "every element must be delivered or dropped: {data}"
+    );
+    assert_eq!(data["flow_state"], "Completed", "{data}");
+    assert_eq!(data["error_count"], 0, "{data}");
+    let printed: Vec<String> = stdout
+        .lines()
+        .filter(|line| line.contains("HELLO, TORVYN!"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(printed.len() as u64, count(&data["elements_delivered"]));
+
+    let (_, summary) = command(&["run"]);
+    assert!(
+        summary.contains("Dropped") && summary.contains("(by full queues)"),
+        "the summary must mention what was dropped:\n{summary}"
+    );
+
+    // `bench` says which queue, and how it was set up. The other queue has a
+    // consumer that keeps up, so it drops nothing under the same policy.
+    let (stdout, _) = command(&[
+        "--format",
+        "json",
+        "bench",
+        "--warmup",
+        "0s",
+        "--duration",
+        "60s",
+    ]);
+    let scheduling = &json_document(&stdout)["data"]["scheduling"];
+    let queues = scheduling["queues"].as_array().expect("queue rows");
+    let [to_transform, to_sink] = queues.as_slice() else {
+        panic!("two edges, two queues: {scheduling}");
+    };
+    assert_eq!(to_transform["to"], "transform", "{scheduling}");
+    assert_eq!(count(&to_transform["elements_dropped"]), 0, "{scheduling}");
+    assert_eq!(to_sink["to"], "sink", "{scheduling}");
+    assert!(count(&to_sink["elements_dropped"]) > 0, "{scheduling}");
+    assert_eq!(
+        scheduling["elements_dropped"], to_sink["elements_dropped"],
+        "{scheduling}"
+    );
+    assert_eq!(count(&to_sink["peak"]), count(&to_sink["capacity"]));
+    // Nothing held a producer back.
+    assert_eq!(count(&scheduling["backpressure_events"]), 0, "{scheduling}");
+
+    (
+        printed,
+        DroppingQueue {
+            capacity: count(&to_sink["capacity"]),
+            policy: to_sink["backpressure_policy"]
+                .as_str()
+                .expect("a policy")
+                .to_owned(),
+        },
+    )
 }
 
 /// The queue in front of the sink, as `bench` reports it.

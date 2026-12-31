@@ -861,7 +861,7 @@ This means backpressure behavior is visible, configurable, and observable. A slo
 Every stream between two components has a **bounded queue** (pre-allocated ring buffer):
 
 - **Default depth:** 64 elements (`DEFAULT_QUEUE_DEPTH` constant).
-- **Configurable** per edge, with `queue_depth`. (A per-flow and a runtime-wide `default_queue_depth` are parsed but not yet applied.)
+- **Configurable** per edge (`queue_depth`), per flow, and for the whole runtime (`default_queue_depth`). The narrowest level that sets it wins.
 - Elements in the queue are lightweight references, not full buffer copies.
 
 Total pipeline memory is bounded and deterministic: `total_memory <= sum(queue_capacity_i * max_element_size_i)` for all streams `i`.
@@ -905,11 +905,11 @@ Each stream is configured with a policy that dictates what happens when the queu
 | `BlockProducer` | Suspend the producer until space is available | No | Yes |
 | `DropOldest` | Discard the oldest element in the queue | Yes | No |
 | `DropNewest` | Discard the new element being produced | Yes | No |
-| `Error` | Return an error to the producer | No | No |
+| `Error` | Fail the flow, naming the queue | The new element | No |
 
-`BlockProducer` is the default because it is the only policy that guarantees no data loss and no unbounded queue growth.
+`BlockProducer` is the default because it is the only policy that guarantees no data loss. It is also the only one that is backpressure: a stream with any other never holds its producer back, and its source is not told to pause on its account. No policy lets a queue grow past its capacity.
 
-**Not yet applied.** A policy can be written in the manifest — `backpressure_policy` under `[runtime.backpressure]` or on an edge — and is parsed and validated, but the runtime does not act on it yet: every full queue blocks its producer.
+A policy is set in the manifest as `backpressure_policy` — `block-producer`, `drop-oldest`, `drop-newest`, or `error` — under `[runtime.backpressure]`, or in the `backpressure` table of a flow or an edge, and is looked up in the same order as the depth. Dropped elements are counted per stream, and their buffers are released at once. When queues fill, how branches of a fan-out behave, and which policy suits what are covered in [Backpressure](../docs/src/concepts/backpressure.md#when-a-queue-is-full).
 
 > **Source:** [crates/torvyn-types/src/enums.rs](../crates/torvyn-types/src/enums.rs), `BackpressurePolicy`.
 
@@ -1012,6 +1012,7 @@ The `EventSink` trait is the hot-path recording interface:
 pub trait EventSink: Send + Sync + 'static {
     fn record_invocation(&self, flow_id, component_id, start_ns, end_ns, status);
     fn record_element_transfer(&self, flow_id, stream_id, element_sequence, queue_depth);
+    fn record_element_dropped(&self, flow_id, stream_id, element_sequence);
     fn record_backpressure(&self, flow_id, stream_id, activated, queue_depth, timestamp_ns);
     fn record_copy(&self, flow_id, resource_id, from, to, bytes, reason);
     fn level(&self) -> ObservabilityLevel;

@@ -30,7 +30,8 @@ All Torvyn metrics are pre-allocated at flow creation time. Counters are `Atomic
 
 | Metric Name | Type | Unit | Labels | Description |
 |-------------|------|------|--------|-------------|
-| `stream.elements.transferred` | Counter | count | `flow_id`, `stream_id` | Total elements transferred through this stream. |
+| `stream.elements.transferred` | Counter | count | `flow_id`, `stream_id` | Total elements queued on this stream. |
+| `stream.elements.dropped` | Counter | count | `flow_id`, `stream_id` | Elements discarded because the stream's queue was full, under `drop-oldest` or `drop-newest`. One dropped after waiting in the queue also counts as transferred. |
 | `stream.backpressure.events` | Counter | count | `flow_id`, `stream_id` | Total backpressure activation events. |
 | `stream.backpressure.duration_ns` | Counter | ns | `flow_id`, `stream_id` | Total time spent in backpressure. |
 | `stream.queue.current_depth` | Gauge | count | `flow_id`, `stream_id` | Current queue depth. |

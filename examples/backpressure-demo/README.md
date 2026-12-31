@@ -98,10 +98,12 @@ to = { node = "sink", port = "input" }
 queue_depth = 16
 ```
 
+What happens when it fills is up to the manifest too. Add `backpressure = { backpressure_policy = "drop-oldest" }` to the edge, and the source is never paused: it runs to the end while the sink flushes, the queue keeps the newest 16 elements, and the summary says how many were dropped. No rebuild is needed.
+
 The source's configuration is the number of elements to produce (`config = "1000"`), and the sink's is the batch size (`config = "100"`). Both nodes are granted `stdio:stdout` so that they can print.
 
 ## Learn More
 
-- [Backpressure](../../docs/src/concepts/backpressure.md), including [what happens when a sink asks to pause](../../docs/src/concepts/backpressure.md#when-a-sink-asks-to-pause)
+- [Backpressure](../../docs/src/concepts/backpressure.md), including [what happens when a sink asks to pause](../../docs/src/concepts/backpressure.md#when-a-sink-asks-to-pause) and [when a queue is full](../../docs/src/concepts/backpressure.md#when-a-queue-is-full)
 - [CLI Reference: `torvyn trace`](../../documents/cli-reference.md#torvyn-trace)
 - [CLI Reference: `torvyn bench`](../../documents/cli-reference.md#torvyn-bench)

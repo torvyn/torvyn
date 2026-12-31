@@ -23,6 +23,7 @@ use crate::error::{FlowCreationError, FlowError};
 use crate::events::{ReactorCommand, ReactorEvent, ShutdownResult};
 use crate::flow_driver::{FlowDriver, FlowDriverHandle, FlowOutcome};
 use crate::metrics::FlowCompletionStats;
+use crate::queue::BoundedQueue;
 use crate::stream::StreamState;
 
 /// What a flow driver's task returns when the flow is over.
@@ -227,6 +228,8 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
     /// # Errors
     /// - [`FlowCreationError::InvalidTopology`] if the topology fails
     ///   validation or `instances.len()` does not match the stage count.
+    /// - [`FlowCreationError::QueueTooLarge`] if there is not the memory for
+    ///   one of its queues.
     fn spawn_flow_with_instances(
         &mut self,
         config: FlowConfig,
@@ -247,6 +250,10 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
 
         // 3. Assign flow ID.
         let flow_id = FlowId::new(self.next_flow_id.fetch_add(1, Ordering::Relaxed));
+
+        // 4. Build streams from connections. This can fail, so it comes before
+        //    anything is told of the flow.
+        let streams = build_streams(&config, flow_id)?;
 
         // Capture the stage component identities before `config` is moved into
         // the driver task, so the flow's host-managed resources can be
@@ -291,38 +298,6 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
                 instance.set_trace_context(trace_context);
             }
         }
-
-        // 4. Build streams from connections.
-        let streams: Vec<StreamState> = config
-            .topology
-            .connections
-            .iter()
-            .enumerate()
-            .map(|(idx, conn)| {
-                let capacity = conn
-                    .config
-                    .capacity
-                    .unwrap_or(config.default_queue_capacity);
-                let policy = conn
-                    .config
-                    .backpressure_policy
-                    .unwrap_or(config.default_backpressure_policy);
-                let low_wm = conn
-                    .config
-                    .low_watermark_ratio
-                    .unwrap_or(config.default_low_watermark_ratio);
-
-                StreamState::new(
-                    StreamId::new(idx as u64),
-                    flow_id,
-                    config.topology.stages[conn.from_stage].component_id,
-                    config.topology.stages[conn.to_stage].component_id,
-                    capacity,
-                    policy,
-                    low_wm,
-                )
-            })
-            .collect();
 
         // 5. Build the driver, which consumes config, instances, and streams.
         //    `Arc<I>: ComponentInvoker` via the blanket impl in
@@ -372,36 +347,7 @@ impl<I: ComponentInvoker + 'static, E: EventSink + Clone + 'static> ReactorCoord
         let flow_id = FlowId::new(self.next_flow_id.fetch_add(1, Ordering::Relaxed));
 
         // Build streams from connections.
-        let _streams: Vec<StreamState> = config
-            .topology
-            .connections
-            .iter()
-            .enumerate()
-            .map(|(idx, conn)| {
-                let capacity = conn
-                    .config
-                    .capacity
-                    .unwrap_or(config.default_queue_capacity);
-                let policy = conn
-                    .config
-                    .backpressure_policy
-                    .unwrap_or(config.default_backpressure_policy);
-                let low_wm = conn
-                    .config
-                    .low_watermark_ratio
-                    .unwrap_or(config.default_low_watermark_ratio);
-
-                StreamState::new(
-                    StreamId::new(idx as u64),
-                    flow_id,
-                    config.topology.stages[conn.from_stage].component_id,
-                    config.topology.stages[conn.to_stage].component_id,
-                    capacity,
-                    policy,
-                    low_wm,
-                )
-            })
-            .collect();
+        let _streams = build_streams(&config, flow_id)?;
 
         // Placeholder: in production, instances come from the host runtime.
         // For now, this is a placeholder for the integration point.
@@ -723,4 +669,61 @@ async fn abort(join_handle: JoinHandle<DriverReturn>) -> Option<Result<DriverRet
         Ok(returned) => Some(returned),
         Err(_) => None,
     }
+}
+
+/// Build the streams of a flow from its topology's connections, taking the
+/// flow's defaults for what a connection leaves unset.
+///
+/// How much a queue holds is configuration, so one that cannot be allocated is
+/// refused rather than left to panic: this runs on the coordinator's task,
+/// which every flow depends on.
+///
+/// # Errors
+/// - [`FlowCreationError::QueueTooLarge`] if there is not the memory for one
+///   of the queues.
+/// - [`FlowCreationError::InvalidTopology`] if one is to hold nothing.
+///
+/// # COLD PATH — called once per flow.
+fn build_streams(
+    config: &FlowConfig,
+    flow_id: FlowId,
+) -> Result<Vec<StreamState>, FlowCreationError> {
+    config
+        .topology
+        .connections
+        .iter()
+        .enumerate()
+        .map(|(idx, conn)| {
+            let producer = config.topology.stages[conn.from_stage].component_id;
+            let consumer = config.topology.stages[conn.to_stage].component_id;
+            let capacity = conn
+                .config
+                .capacity
+                .unwrap_or(config.default_queue_capacity);
+            if capacity == 0 {
+                return Err(FlowCreationError::InvalidTopology(format!(
+                    "the queue from '{producer}' to '{consumer}' holds no elements"
+                )));
+            }
+            let queue =
+                BoundedQueue::try_new(capacity).map_err(|_| FlowCreationError::QueueTooLarge {
+                    producer,
+                    consumer,
+                    capacity,
+                })?;
+            Ok(StreamState::with_queue(
+                StreamId::new(idx as u64),
+                flow_id,
+                producer,
+                consumer,
+                queue,
+                conn.config
+                    .backpressure_policy
+                    .unwrap_or(config.default_backpressure_policy),
+                conn.config
+                    .low_watermark_ratio
+                    .unwrap_or(config.default_low_watermark_ratio),
+            ))
+        })
+        .collect()
 }

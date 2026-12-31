@@ -287,6 +287,16 @@ impl ComponentInvoker for BufferInvoker {
         Ok(())
     }
 
+    fn release_payload(
+        &self,
+        _producer: &ComponentInstance,
+        payload: BufferHandle,
+    ) -> Result<(), ProcessError> {
+        self.resources
+            .release(payload, OwnerId::Host)
+            .map_err(|e| ProcessError::Internal(e.to_string()))
+    }
+
     async fn invoke_notify_backpressure(
         &self,
         _instance: &mut ComponentInstance,

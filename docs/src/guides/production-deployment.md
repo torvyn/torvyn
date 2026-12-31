@@ -26,7 +26,7 @@ Wasmtime's fuel mechanism provides CPU time limiting per component invocation. T
 
 The default queue depth of 64 elements per stream is suitable for most workloads. Increase it for bursty sources (to absorb bursts without triggering backpressure) or decrease it for latency-sensitive pipelines (smaller queues reduce maximum queuing delay).
 
-Total queue memory = `Σ(queue_depth × max_element_handle_size)` per stream. Since queues hold handle references (not payload bytes), queue memory is small relative to buffer pool memory.
+Total queue memory = `Σ(queue_depth × max_element_handle_size)` per stream. Since queues hold handle references (not payload bytes), queue memory is small relative to buffer pool memory. It is allocated in full when a flow starts.
 
 ## Monitoring and Alerting Setup
 

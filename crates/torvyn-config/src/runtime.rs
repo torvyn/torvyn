@@ -85,7 +85,8 @@ pub struct BackpressureConfig {
     pub default_queue_depth: usize,
 
     /// What happens when a queue is full.
-    /// Valid values: `"block-producer"`, `"drop-oldest"`, `"drop-newest"`, `"error"`.
+    /// Valid values: `"block-producer"`, `"drop-oldest"`, `"drop-newest"`, `"error"`:
+    /// the names [`torvyn_types::BackpressurePolicy`] goes by.
     /// Default: `"block-producer"` (renamed from `overflow_policy` per Doc 10, C02-3).
     #[serde(default = "default_backpressure_policy")]
     pub backpressure_policy: String,
@@ -106,6 +107,39 @@ impl Default for BackpressureConfig {
             backpressure_policy: default_backpressure_policy(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// BackpressureOverride
+// ---------------------------------------------------------------------------
+
+/// What a flow or an edge changes about the backpressure settings it would
+/// otherwise inherit.
+///
+/// It has the keys of [`BackpressureConfig`], but one that is absent is
+/// inherited rather than defaulted. Were the default filled in, a flow that
+/// set only a policy would also undo the queue depth the runtime was given.
+///
+/// # Examples
+/// ```
+/// use torvyn_config::BackpressureOverride;
+///
+/// let edge: BackpressureOverride =
+///     toml::from_str(r#"backpressure_policy = "drop-oldest""#).unwrap();
+/// assert_eq!(edge.backpressure_policy.as_deref(), Some("drop-oldest"));
+/// assert_eq!(edge.default_queue_depth, None);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackpressureOverride {
+    /// How many elements a queue holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_queue_depth: Option<usize>,
+
+    /// What happens when a queue is full. The valid values are those of
+    /// [`BackpressureConfig::backpressure_policy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backpressure_policy: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

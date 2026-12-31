@@ -60,7 +60,7 @@ torvyn bench --duration 30s --warmup 5s
 
 ### Queue Depths
 
-Increase `default_queue_depth` (or per-stream `queue_depth`) to absorb bursts from bursty sources. Decrease it for latency-sensitive pipelines where you prefer backpressure over queuing delay. The default of 64 is a balanced starting point.
+Increase `default_queue_depth` (or per-stream `queue_depth`) to absorb bursts from bursty sources. Decrease it for latency-sensitive pipelines where you prefer backpressure over queuing delay. The default of 64 is a balanced starting point. Where stale data is worth less than delay, a [policy that drops](../concepts/backpressure.md#when-a-queue-is-full) keeps a stage that has fallen behind from holding up the ones before it.
 
 ### Pool Sizes
 

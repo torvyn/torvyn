@@ -1,7 +1,7 @@
 [book]
 title = "Torvyn Documentation"
 description = "Documentation for the Torvyn ownership-aware reactive streaming runtime"
-authors = ["Torvyn Contributors"]
+authors = ["Torvyn Authors"]
 language = "en"
 src = "src"
 

@@ -541,7 +541,7 @@ Hello, Torvyn! (5)
   Flow state:  Completed
 ```
 
-`Elements` counts what the sources produced, each element once however many stages it passes through; `Delivered` counts what the sinks consumed, one per element per sink. `Duration` is the flow's own, as the runtime measured it — or, for a run stopped early, the time until it was told to stop. Such a run's summary also says what stopped it (`Stopped by`; `stopped_by` in JSON).
+`Elements` counts what the sources produced, each element once however many stages it passes through; `Delivered` counts what the sinks consumed, one per element per sink. If any queue has a [policy that drops](../docs/src/concepts/backpressure.md#when-a-queue-is-full) and did, a `Dropped` line says how many elements were discarded. `Duration` is the flow's own, as the runtime measured it — or, for a run stopped early, the time until it was told to stop. Such a run's summary also says what stopped it (`Stopped by`; `stopped_by` in JSON).
 
 **JSON** (the same flow, run again):
 
@@ -553,6 +553,7 @@ Hello, Torvyn! (5)
     "duration_secs": 0.000142291,
     "elements_processed": 5,
     "elements_delivered": 5,
+    "elements_dropped": 0,
     "throughput_elem_per_sec": 35139.256874995604,
     "error_count": 0,
     "flow_name": "main",
@@ -664,6 +665,7 @@ torvyn trace --limit 10 --show-buffers --show-backpressure
     "total_copies": 8,
     "buffer_reuse_pct": 0.0,
     "backpressure_events": 0,
+    "elements_dropped": 0,
     "traces": [
       {
         "element_id": 0,
@@ -819,7 +821,7 @@ For the three-stage pipeline the [quickstart](../docs/src/getting-started/quicks
 warning: Flow "main" completed during warmup, after 7.0ms. It has a finite source, so there was no sustained load to measure; the report covers the whole run. Use `--warmup 0s` to drop the warmup, or benchmark a flow whose source does not terminate.
 ```
 
-Every figure covers the measurement window: counters, buffer allocations, and latency percentiles alike, so the warmup reaches none of them. The exception is a queue's peak — a high-water mark, which cannot be split at the end of the warmup — and its section header says it covers the whole run. A queue's capacity is the one its stream connection was configured with.
+Every figure covers the measurement window: counters, buffer allocations, and latency percentiles alike, so the warmup reaches none of them. The exception is a queue's peak — a high-water mark, which cannot be split at the end of the warmup — and its section header says it covers the whole run. A queue's capacity is the one its stream connection was configured with. If full queues discarded any elements, an `Elements dropped` line under `Scheduling` says how many; the JSON says which queues did, and each one's policy.
 
 `Elements/s` counts what the sources produced, each element once; `Delivered/s` counts deliveries to sinks, one per element per sink, so a fan-out to two sinks delivers twice the elements it takes in. `Pool reuse rate` is the share of buffer allocations a pool served rather than the system allocator; it reads `n/a` when nothing was allocated. Latency percentiles are estimates from a fixed-bucket histogram, bounded by the latencies actually observed. Nothing is reported that the runtime does not measure: there is no peak-memory or scheduler-wakeup figure.
 
@@ -867,13 +869,16 @@ The flow above finishes in milliseconds, long before the warmup ends, so the rep
     },
     "scheduling": {
       "backpressure_events": 0,
+      "elements_dropped": 0,
       "queues": [
         {
           "from": "hello-source",
           "to": "hello-sink",
           "peak": 1,
           "capacity": 64,
-          "backpressure_events": 0
+          "backpressure_policy": "block-producer",
+          "backpressure_events": 0,
+          "elements_dropped": 0
         }
       ]
     },
@@ -1362,8 +1367,8 @@ policy = "weighted-fair"            # Default: "weighted-fair". Values: round-ro
 default_priority = 5                # Default: 5. Range: 1 (lowest) to 10 (highest).
 
 [runtime.backpressure]
-default_queue_depth = 64            # Default: 64. Max elements in inter-component queue.
-backpressure_policy = "block-producer"  # Default: "block-producer". Values: block-producer, drop-oldest, drop-newest, error.
+default_queue_depth = 64            # Default: 64. Max elements in inter-component queue. A flow or edge can override it.
+backpressure_policy = "block-producer"  # Default: "block-producer". Values: block-producer, drop-oldest, drop-newest, error. A flow or edge can override it.
 
 # ──────────────────────────────────────────────────────────────
 # [observability] — Observability configuration
@@ -1438,7 +1443,7 @@ Memory size strings (e.g., `max_memory_per_component`) accept the following suff
 
 Suffix matching is case-insensitive.
 
-<sup>Source: [runtime.rs:368&#8211;400](../crates/torvyn-config/src/runtime.rs#L368-L400)</sup>
+<sup>Source: [runtime.rs:402&#8211;434](../crates/torvyn-config/src/runtime.rs#L402-L434)</sup>
 
 ### Environment Variables
 

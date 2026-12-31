@@ -24,8 +24,9 @@ pub struct FlowMetricsSnapshot {
     /// Elements the flow's sinks consumed: one per element per sink.
     ///
     /// Fewer than [`elements_total`](Self::elements_total) when a processor
-    /// filtered elements out or the flow stopped with elements in flight; a
-    /// multiple of it when a fan-out delivers each element to several sinks.
+    /// filtered elements out, a full queue [dropped](Self::elements_dropped)
+    /// some, or the flow stopped with elements in flight; a multiple of it
+    /// when a fan-out delivers each element to several sinks.
     /// It is also the number of samples the latency figures summarise.
     #[serde(default)]
     pub elements_delivered: u64,
@@ -99,8 +100,13 @@ pub struct ComponentMetricsSnapshot {
 pub struct StreamMetricsSnapshot {
     /// Stream connection identifier.
     pub stream_id: StreamId,
-    /// Total elements transferred.
+    /// Total elements queued on the stream.
     pub elements: u64,
+    /// Elements the stream discarded because its queue was full, under a
+    /// policy that drops. One dropped after waiting in the queue is also in
+    /// [`elements`](Self::elements); one dropped on arrival is not.
+    #[serde(default)]
+    pub elements_dropped: u64,
     /// Current queue depth.
     pub queue_depth: u64,
     /// Peak queue depth.
@@ -110,6 +116,17 @@ pub struct StreamMetricsSnapshot {
     /// Cumulative backpressure duration in nanoseconds, over the episodes
     /// that had ended when the snapshot was taken.
     pub backpressure_duration_ns: u64,
+}
+
+impl FlowMetricsSnapshot {
+    /// Elements the flow's streams discarded because their queues were full,
+    /// over all of its streams: under a fan-out, one element dropped by two
+    /// branches counts twice.
+    ///
+    /// # COLD PATH
+    pub fn elements_dropped(&self) -> u64 {
+        self.streams.iter().map(|s| s.elements_dropped).sum()
+    }
 }
 
 /// Take a point-in-time snapshot from live flow metrics.
@@ -140,6 +157,7 @@ pub fn snapshot_flow(metrics: &FlowMetrics) -> FlowMetricsSnapshot {
         .map(|s| StreamMetricsSnapshot {
             stream_id: s.stream_id,
             elements: s.elements.read(),
+            elements_dropped: s.elements_dropped.read(),
             queue_depth: s.queue_depth.read(),
             queue_depth_peak: s.queue_depth_peak.read(),
             backpressure_events: s.backpressure_events.read(),
@@ -227,6 +245,7 @@ pub fn delta(start: &FlowMetricsSnapshot, end: &FlowMetricsSnapshot) -> FlowMetr
             StreamMetricsSnapshot {
                 stream_id: s.stream_id,
                 elements: s.elements.saturating_sub(before.elements),
+                elements_dropped: s.elements_dropped.saturating_sub(before.elements_dropped),
                 queue_depth: s.queue_depth,
                 queue_depth_peak: s.queue_depth_peak,
                 backpressure_events: s
@@ -473,6 +492,7 @@ mod tests {
         component.errors.increment(1);
         component.fuel_consumed.increment(100);
         stream.elements.increment(10);
+        stream.elements_dropped.increment(7);
         stream.backpressure_activated(1_000);
         stream.backpressure_deactivated(1_500);
         let start = snapshot_flow(&fm);
@@ -487,6 +507,7 @@ mod tests {
         component.invocations.increment(4);
         component.fuel_consumed.increment(40);
         stream.elements.increment(4);
+        stream.elements_dropped.increment(2);
         stream.backpressure_activated(2_000);
         stream.backpressure_deactivated(2_300);
         let end = snapshot_flow(&fm);
@@ -508,6 +529,7 @@ mod tests {
 
         let st = &d.streams[0];
         assert_eq!(st.elements, 4);
+        assert_eq!(st.elements_dropped, 2);
         assert_eq!(st.backpressure_events, 1);
         assert_eq!(st.backpressure_duration_ns, 300);
     }
@@ -647,6 +669,42 @@ mod tests {
             d.components[0].processing_time_p50_ns,
             live_end.components[0].processing_time_p50_ns
         );
+    }
+
+    #[test]
+    fn test_dropped_elements_are_kept_per_stream_and_totalled_for_the_flow() {
+        let fm = FlowMetrics::new(
+            FlowId::new(1),
+            &[ComponentId::new(1)],
+            &[StreamId::new(0), StreamId::new(1), StreamId::new(2)],
+            0,
+        );
+        assert_eq!(snapshot_flow(&fm).elements_dropped(), 0);
+
+        fm.stream(StreamId::new(0))
+            .unwrap()
+            .elements_dropped
+            .increment(5);
+        fm.stream(StreamId::new(2))
+            .unwrap()
+            .elements_dropped
+            .increment(3);
+        let snap = snapshot_flow(&fm);
+        let per_stream: Vec<u64> = snap.streams.iter().map(|s| s.elements_dropped).collect();
+        assert_eq!(per_stream, [5, 0, 3]);
+        assert_eq!(snap.elements_dropped(), 8);
+    }
+
+    #[test]
+    fn test_snapshot_exported_before_drops_were_counted_still_reads() {
+        let mut json = serde_json::to_value(snapshot_flow(&two_stage_flow())).unwrap();
+        assert_eq!(json["streams"][0]["elements_dropped"], 0);
+        json["streams"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("elements_dropped");
+        let restored: FlowMetricsSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.elements_dropped(), 0);
     }
 
     #[test]
