@@ -52,14 +52,17 @@ Implements the two-configuration-context model: component manifests (`Torvyn.tom
 
 ### `torvyn-engine` — Wasm Engine Abstraction
 **Path:** `crates/torvyn-engine/`
+**Unsafe code:** Two uses: loading a precompiled component from the cache, and returning lent payload bytes to Wasmtime (`types_interface`).
 
 Abstracts over the WebAssembly runtime. Defines the `WasmEngine` trait (compile, instantiate, configure) and provides a `WasmtimeEngine` implementation that wraps Wasmtime. Also defines the `ComponentInvoker` trait with typed methods (`invoke_pull`, `invoke_process`, `invoke_push`) that the reactor uses to call into components on the hot path. Manages a `CompiledComponentCache` keyed by `ComponentTypeId` (SHA-256 of the component binary) for compilation deduplication.
 
+The host functions of `torvyn:streaming/types` are registered by hand, in `types_interface`, rather than by Wasmtime's `bindgen!`, whose signatures would copy every payload through a `Vec` on its way across. When you change `types.wit`, change that module with it: `tests/wit_conformance.rs` fails until the two agree.
+
 ### `torvyn-resources` — Buffer Pools & Ownership
 **Path:** `crates/torvyn-resources/`
-**Unsafe code:** Isolated to the `buffer` module (allocation/deallocation), with `// SAFETY:` comments on every unsafe block.
+**Unsafe code:** Confined to buffer memory: allocating it (`buffer`), pooling it (`pool`), lending it to a reader (`lend`), and the table and manager that hold it. Every unsafe block has a `// SAFETY:` comment.
 
-The central resource registry. Manages tiered buffer pools (Small, Medium, Large, Huge), the resource ownership state machine (`Pooled → Owned → Borrowed → Transit → Pooled`), copy accounting (the `CopyLedger` that tracks every payload copy with its reason), per-component memory budgets (`BudgetRegistry`), and the `ResourceTable` that maps generational `ResourceId` handles to actual buffer entries. This crate is where Torvyn's ownership-aware design is enforced at runtime.
+The central resource registry. Manages tiered buffer pools (Small, Medium, Large, Huge), the resource ownership state machine (`Pooled → Owned → Borrowed → Transit → Pooled`), copy accounting (the `CopyLedger` that records every payload copy with its reason), per-component memory budgets (`BudgetRegistry`), and the `ResourceTable` that maps generational `ResourceId` handles to actual buffer entries. This crate is where Torvyn's ownership-aware design is enforced at runtime.
 
 ### `torvyn-reactor` — Stream Scheduling & Backpressure
 **Path:** `crates/torvyn-reactor/`

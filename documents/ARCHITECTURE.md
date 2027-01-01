@@ -31,7 +31,7 @@ An architectural overview of Torvyn for engineers evaluating adoption or contrib
 
 ## What Torvyn Is
 
-Torvyn is a reactive streaming runtime that composes sandboxed WebAssembly components into low-latency pipelines on a single node. Components communicate through typed WIT contracts with explicit ownership semantics. The runtime manages all buffer memory, enforces backpressure, tracks every data copy, and exports fine-grained observability.
+Torvyn is a reactive streaming runtime that composes sandboxed WebAssembly components into low-latency pipelines on a single node. Components communicate through typed WIT contracts with explicit ownership semantics. The runtime manages all buffer memory, enforces backpressure, records every payload copy, and exports fine-grained observability.
 
 Six concepts define the programming model:
 
@@ -188,7 +188,7 @@ graph TB
 
 ### Stream Element Processing — Hot Path
 
-Every data element traverses this path through a Source → Processor → Sink pipeline. The pipeline produces exactly **4 measured payload copies** per element: the source writes into a buffer (1), the processor reads the input buffer (2) and writes into an output buffer (3), and the sink reads the final buffer (4). All copies are instrumented by the resource manager's copy ledger.
+Every data element traverses this path through a Source → Processor → Sink pipeline. The pipeline produces exactly **4 measured payload copies** per element: the source writes into a buffer (1), the processor reads the input buffer (2) and writes into an output buffer (3), and the sink reads the final buffer (4). Each is a single copy between a component's linear memory and a host buffer, with no intermediate copy in the host, and the resource manager's copy ledger records all of them.
 
 ```mermaid
 sequenceDiagram

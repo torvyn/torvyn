@@ -38,6 +38,9 @@ pub mod types;
 pub mod host_state;
 
 #[cfg(feature = "wasmtime-backend")]
+mod types_interface;
+
+#[cfg(feature = "wasmtime-backend")]
 #[doc(hidden)]
 pub mod wit_bindings;
 

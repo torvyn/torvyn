@@ -494,7 +494,7 @@ Torvyn centralizes all buffer management in the host runtime:
 
 - **Components never allocate host memory.** They request buffers through the `buffer-allocator` import and receive opaque handles.
 - **The host tracks every buffer's owner.** Ownership can be transferred but never duplicated.
-- **Every copy is instrumented.** The resource manager records every data movement for observability and benchmarking.
+- **Every payload copy is recorded.** A payload crosses a component boundary in a single copy, between the component's memory and a host buffer, and the resource manager records it for observability and benchmarking.
 - **Buffers are pooled for reuse.** Returned buffers go back to tiered pools, avoiding allocation overhead on the hot path.
 
 **The trade-off is explicit:** Cross-component data transfer requires copying through the canonical ABI. Torvyn accepts this cost and makes it measurable rather than promising zero-copy where it is not achievable.
@@ -648,30 +648,20 @@ sequenceDiagram
 
 ### 3.6 Copy Accounting
 
-Every copy operation produces a `TransferRecord`:
-
-```rust
-pub struct TransferRecord {
-    pub source: ComponentId,
-    pub destination: ComponentId,
-    pub byte_count: u64,
-    pub copy_reason: CopyReason,
-    pub timestamp_ns: u64,
-}
-```
-
-The `CopyReason` enum distinguishes four copy scenarios:
+The resource manager's copy ledger records every payload copy as it is made, with its size and a `CopyReason`. Two reasons occur:
 
 | Reason | When |
 |--------|------|
-| `HostToComponent` | Data enters component linear memory |
-| `ComponentToHost` | Data extracted from component to host buffer |
-| `CrossComponent` | Transfer between components via host intermediary |
-| `PoolReturn` | Buffer returned to pool |
+| `HostToComponent` | A component calls `buffer.read()` or `read-all()` |
+| `ComponentToHost` | A component calls `mutable-buffer.write()` or `append()` |
 
-Per-flow aggregated statistics (`FlowCopyStatsSnapshot`) track total bytes, total operations, and breakdown by reason. The `torvyn bench` command reports these as copy amplification metrics.
+`CopyReason` also defines `CrossComponent` and `PoolReturn`. The runtime makes no such copies: components exchange handles, and a buffer returns to its pool without its payload going anywhere.
 
-> **Source:** [crates/torvyn-types/src/enums.rs](../crates/torvyn-types/src/enums.rs), `CopyReason`; [crates/torvyn-types/src/records.rs](../crates/torvyn-types/src/records.rs), `TransferRecord`.
+Each of those calls is one copy, directly between the component's linear memory and the host buffer. `buffer-allocator.clone-into-mutable` is recorded as one of each. What the ledger does not count is anything other than payload: the element metadata passed with each call, and copies a component makes within its own memory.
+
+Per-flow aggregated statistics (`FlowCopyStatsSnapshot`) track total bytes, total operations, and breakdown by reason. `torvyn trace` and `torvyn bench` report the totals.
+
+> **Source:** [crates/torvyn-types/src/enums.rs](../crates/torvyn-types/src/enums.rs), `CopyReason`; [crates/torvyn-resources/src/accounting.rs](../crates/torvyn-resources/src/accounting.rs), `CopyLedger`.
 
 ### 3.7 Generational Handles and ABA Safety
 

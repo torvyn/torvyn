@@ -15,7 +15,7 @@ A host-managed immutable byte buffer. Buffers exist in host memory, not in compo
 | `read` | `func(offset: u64, len: u64) -> list<u8>` | Read-only (borrow). **Triggers a measured copy** from host to component memory. | Read up to `len` bytes starting at `offset`. Returns fewer bytes if buffer is shorter than `offset+len`. |
 | `read-all` | `func() -> list<u8>` | Read-only (borrow). **Triggers a measured copy.** | Read the entire buffer contents. Equivalent to `read(0, self.size())`. |
 
-**Performance note:** `read` and `read-all` copy data from host memory into component linear memory. The resource manager records this as a `PayloadRead` copy event. Components that only need metadata should use `size()` and `content-type()` instead.
+**Performance note:** `read` and `read-all` copy data from host memory into component linear memory. Each call is one copy, which the resource manager records as `HostToComponent`. Components that only need metadata should use `size()` and `content-type()` instead.
 
 ### `resource mutable-buffer`
 

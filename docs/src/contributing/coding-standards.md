@@ -154,7 +154,7 @@ Every pull request description must include:
 
 ## Unsafe Code Policy
 
-Unsafe code is forbidden by default. The `#![forbid(unsafe_code)]` attribute is set on all crates except `torvyn-resources`, which requires unsafe for buffer allocation and deallocation.
+Unsafe code is forbidden by default. Two crates have a use for it: `torvyn-resources`, for the memory behind buffers, and `torvyn-engine`, for loading precompiled components and for handing payload bytes to Wasmtime without copying them first.
 
 If you need to add unsafe code:
 

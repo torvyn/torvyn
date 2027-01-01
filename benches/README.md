@@ -237,6 +237,24 @@ Numbers will differ on Linux CI runners, on other hardware, and under load.
 They are representative figures, not guaranteed SLOs. Reproduce with the
 command above and compare against your own hardware.
 
+**The real-Wasm figures were recorded on an earlier version of the payload
+path, and have not been re-recorded since it changed.** That version copied
+each payload twice at every component boundary, where the copy ledger recorded
+one of the two, and cleared a released buffer's whole capacity rather than the
+bytes written to it. A payload now crosses in one copy. The mock-invoker and
+gRPC figures are not affected.
+
+What the change saved, from the two versions timed in turn in the same minutes.
+Other programs were running, so read the percentages and not the times behind
+them. Source → Processor → Sink, per element, median of 14 rounds:
+
+| Payload | 256 B | 4 KiB | 16 KiB | 64 KiB | 70 000 B | 1 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Time saved | 6% | 11% | 36% | 17% | 69% | 48% |
+
+A 70 000-byte payload saves the most because it is a little too big for a
+64 KiB buffer and takes a 1 MiB one, which used to be cleared from end to end.
+
 ### Real Wasm — what a pipeline costs
 
 Three `cargo component`-built guests, 256-byte payloads, per-iteration
@@ -261,9 +279,11 @@ Pipeline startup, compilation already cached:
 
 ### Real Wasm — payload scaling
 
-Source → Processor → Sink, 1 000 elements, four copies per element. "Copy
-traffic" is the total payload bytes the resource manager actually moved
-(`4 × payload × 1 000`), which is what the copy ledger counts.
+Source → Processor → Sink, 1 000 elements, four recorded copies per element.
+"Copy traffic" is the payload bytes in the copy ledger (`4 × payload × 1 000`).
+When these figures were recorded the runtime moved twice that, so the bandwidth
+column, which divides recorded bytes by total time, understates what the
+machine sustained.
 
 | Payload | Pool tier | Per element | Copy traffic | Aggregate copy bandwidth |
 |---:|---|---:|---:|---:|
@@ -275,8 +295,8 @@ traffic" is the total payload bytes the resource manager actually moved
 **The headline result of this sweep:** per-element cost is essentially flat
 from 8 B to 4 KiB. Growing the payload 512× adds 0.61 µs — 14% — because the
 copies are running out of cache at memory bandwidth while a fixed ~4.4 µs of
-guest-call and scheduling cost dominates. Only at 64 KiB do the four copies
-become the bill, and there they sustain 16 GB/s.
+guest-call and scheduling cost dominates. Only at 64 KiB do the copies become
+the bill, and there they sustain at least 16 GB/s.
 
 So the four-copies-per-element design is not what limits small-element
 throughput; boundary crossings are. That is an actionable finding, and it is

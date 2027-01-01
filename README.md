@@ -18,7 +18,7 @@
 
 ## What is Torvyn?
 
-Torvyn is an ownership-aware reactive component runtime for building safe, low-latency, polyglot streaming pipelines. It composes sandboxed WebAssembly components into pipelines on a single node, using typed WIT contracts with explicit ownership semantics. The runtime manages all buffer memory, enforces backpressure, tracks every data copy, and exports fine-grained observability. Components can be written in any language that compiles to WebAssembly Components.
+Torvyn is an ownership-aware reactive component runtime for building safe, low-latency, polyglot streaming pipelines. It composes sandboxed WebAssembly components into pipelines on a single node, using typed WIT contracts with explicit ownership semantics. The runtime manages all buffer memory, enforces backpressure, records every payload copy, and exports fine-grained observability. Components can be written in any language that compiles to WebAssembly Components.
 
 ## Why Torvyn?
 
@@ -196,7 +196,9 @@ graph TD
 
 ### Stream Element Hot Path
 
-Every data element traverses this path through a Source → Processor → Sink pipeline, producing exactly **4 measured payload copies** per element. All copies are instrumented by the resource manager's copy ledger.
+Every data element traverses this path through a Source → Processor → Sink pipeline. When each stage reads its input once and writes its output once, that is exactly **4 payload copies** per element, and the resource manager's copy ledger records all four.
+
+Each is a single copy between a component's linear memory and a host buffer, with no intermediate copy in the host. The ledger counts payload bytes crossing that boundary. It does not count an element's metadata, or copies a component makes within its own memory.
 
 ```mermaid
 sequenceDiagram
@@ -325,7 +327,7 @@ The starter template creates a two-component pipeline (Source to Sink) with WIT 
 ## Key Features
 
 - **Contract-first composition** — WIT interface definitions specify data exchange, ownership rules, and error models. Compatibility is validated before runtime.
-- **Ownership-aware resources** — Host-managed byte buffers with explicit create / borrow / transfer / release lifecycle. Every copy is instrumented.
+- **Ownership-aware resources** — Host-managed byte buffers with explicit create / borrow / transfer / release lifecycle. A payload crosses a component boundary in one copy, and every one is recorded.
 - **Reactive backpressure** — Bounded queues with high/low watermark flow control and credit-based demand propagation. Slow consumers cannot cause unbounded queue growth.
 - **Capability-based security** — Deny-all-by-default sandboxing. Each component receives only the permissions explicitly granted.
 - **Per-element observability** — Three-level system (Off / Production / Diagnostic) with explicit overhead budgets. Production records counters and histograms; Diagnostic additionally retains a span per component invocation, so `torvyn trace` shows each element's real path through the pipeline. Spans carry W3C trace and span ids — readable by components themselves — and export as OTLP/HTTP JSON.
@@ -352,6 +354,11 @@ Criterion medians from a full run on an Apple M5 Max, macOS 26.4, Rust 1.97.0
 stable, `bench` profile (LTO + single codegen unit). Reproduce with
 `cargo bench -p torvyn-benchmarks --features real-wasm`.
 
+The real-Wasm figures predate a change that halved the copies a payload makes,
+from two at each component boundary to one, and have not been re-recorded.
+Small payloads are within a few percent of them; large ones are now faster than
+shown, by the amounts in [`benches/README.md`](benches/README.md).
+
 **Real Wasm — what a pipeline costs.** Three `cargo component`-built guests
 through `WasmtimeEngine`, real buffer pool, real Canonical ABI marshalling,
 256-byte payloads.
@@ -361,7 +368,7 @@ through `WasmtimeEngine`, real buffer pool, real Canonical ABI marshalling,
 | Source → Sink, per element (steady state) | 2.66 µs — 387 K elem/s |
 | Source → Processor → Sink, per element (steady state) | 4.50 µs — 228 K elem/s |
 | Payload scaling, 8 B → 4 KiB (Source → Processor → Sink) | 4.40 µs → 5.01 µs per element |
-| Copy bandwidth at 64 KiB payloads (4 copies/element) | 16.2 GB/s |
+| Recorded copy bandwidth at 64 KiB payloads (4 copies/element) | 16.2 GB/s |
 | Pipeline startup, cached components (3 stages) | 125 µs |
 | Speedup vs. gRPC unary localhost, like-for-like | **~11×** |
 

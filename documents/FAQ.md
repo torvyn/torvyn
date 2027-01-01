@@ -381,7 +381,7 @@ Every WebAssembly component has its own **isolated linear memory**. Components c
 
 Torvyn centralizes buffer management in the host for five reasons:
 
-1. **Copy accounting.** The host tracks every data copy (`TransferRecord` with source, destination, byte count, and `CopyReason`). This makes performance visible and measurable.
+1. **Copy accounting.** The host records every payload copy, with its byte count and `CopyReason`. This makes performance visible and measurable.
 2. **Pool reuse.** Returned buffers go back to tiered pools, avoiding allocation overhead on the hot path. Pre-allocated pools mean no allocation jitter.
 3. **Ownership enforcement.** Every buffer has exactly one owner. The host prevents double-free, use-after-free, and stale handle access using generational indices.
 4. **Budget enforcement.** Per-component memory budgets prevent any single component from exhausting host memory through unbounded buffer allocation.
@@ -466,7 +466,7 @@ In a **Source -> Processor -> Sink** pipeline, every element undergoes exactly *
 
 **Filters are the key optimization.** The `filter` interface returns a boolean (`true`/`false`) rather than a new output element. If a filter only examines metadata (sequence number, content-type, timestamp), it triggers **zero payload copies**. This is why filters are a separate interface type --- they have fundamentally different copy characteristics than processors.
 
-The 4-copy count is a consequence of the Wasm memory model: each component has isolated linear memory, so data must cross that boundary. Torvyn makes these copies explicit and measurable rather than hiding them.
+The 4-copy count is a consequence of the Wasm memory model: each component has isolated linear memory, so data must cross that boundary. Each crossing is one copy, straight between the component's memory and the host buffer. Torvyn makes these copies explicit and measurable rather than hiding them.
 
 > **Source:** [03_resource_manager_and_ownership.md](../docs/design/03_resource_manager_and_ownership.md), Section 6; [ARCHITECTURE.md](ARCHITECTURE.md), "Stream Element Processing --- Hot Path"; [concepts.md](concepts.md), Section 3.5.
 

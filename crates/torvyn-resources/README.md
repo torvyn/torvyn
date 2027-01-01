@@ -84,6 +84,7 @@ graph TD
 | `BufferPoolSet` | Collection of tiered pools keyed by `PoolTier` |
 | `PoolTier` | `Small`, `Medium`, `Large`, `Huge` |
 | `TierConfig` | Per-tier capacity, watermark, and pre-allocation settings |
+| `PayloadRef` | Payload bytes lent from a buffer and read in place, good until dropped even if the buffer is released first |
 | `OwnerId` | `Host`, `Component(ComponentId)`, `Transit` |
 | `BufferFlags` / `ContentType` | Bitflags and MIME-style content markers attached to buffers |
 | `FlowResourceStats` | Live counters for a single flow's buffer and copy usage |

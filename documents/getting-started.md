@@ -1078,7 +1078,7 @@ graph LR
     style K_R fill:#7d2d2d,color:#fff
 ```
 
-Every copy is instrumented by the resource manager. `torvyn trace` and `torvyn bench` report the exact count. This number is not an estimate — it is a runtime invariant.
+The resource manager records every payload copy as it is made, and `torvyn trace` and `torvyn bench` report the exact count. It is a count, not an estimate: each call that reads or writes a payload makes one copy, so these three components, which make four such calls per element, make four.
 
 ### Updated manifest for three stages
 

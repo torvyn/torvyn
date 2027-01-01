@@ -1,8 +1,8 @@
 //! Copy accounting for observability and benchmarking.
 //!
-//! Per Doc 03, Section 8: every copy is instrumented. Per-flow summaries
-//! are maintained on the hot path. Individual TransferRecords are recorded
-//! at Diagnostic level via the EventSink.
+//! Per Doc 03, Section 8: every payload copy is recorded. Per-flow summaries
+//! are maintained on the hot path, and each copy is reported to the
+//! `EventSink` as it is made.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

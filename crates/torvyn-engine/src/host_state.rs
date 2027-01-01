@@ -1,11 +1,13 @@
 //! Host-side state stored in each Wasmtime `Store<HostState>`.
 //!
-//! `HostState` carries Torvyn-specific context that the bindgen-generated
-//! host trait implementations access via `caller.data_mut()`. The three
-//! resource types — [`HostBuffer`], [`HostMutableBuffer`], [`HostFlowContext`]
-//! — are the Rust counterparts of the WIT resources defined in
-//! `torvyn:streaming/types`, plumbed in via the `bindgen!` `with:` redirect
-//! in [`crate::wit_bindings`].
+//! `HostState` carries the Torvyn-specific context that every host function
+//! works on, and its methods are those functions: one for each function of the
+//! `torvyn:streaming/types` interface, which `crate::types_interface`
+//! registers, and the bindgen-generated trait for
+//! `torvyn:streaming/buffer-allocator`. The three resource types —
+//! [`HostBuffer`], [`HostMutableBuffer`], [`HostFlowContext`] — are the Rust
+//! counterparts of the WIT resources defined in `torvyn:streaming/types`,
+//! plumbed in via the `bindgen!` `with:` redirect in [`crate::wit_bindings`].
 //!
 //! # Session 2.2: wired to `DefaultResourceManager`
 //!
@@ -16,9 +18,14 @@
 //! [`torvyn_types::BufferHandle`] (manager-wide identity).
 //!
 //! Every guest call that crosses the boundary with bytes — `buffer.read`,
-//! `mutable-buffer.write`, `mutable-buffer.append` — funnels through
-//! `DefaultResourceManager::{read_payload, write_payload}`, which record
-//! the copy in the `CopyLedger`.
+//! `buffer.read-all`, `mutable-buffer.write`, `mutable-buffer.append` —
+//! funnels through `DefaultResourceManager::{lend_payload, write_payload}`,
+//! which record the copy in the `CopyLedger`.
+//!
+//! Each makes exactly the one copy it records, between the guest's memory and
+//! the buffer. A write is handed the guest's bytes where they lie, and a read
+//! returns the buffer's own, lent for as long as Wasmtime takes to copy them
+//! into the guest (`HostState::lent`).
 
 use std::sync::Arc;
 
@@ -26,7 +33,7 @@ use wasmtime::component::{Resource, ResourceTable};
 use wasmtime_wasi::sockets::SocketAddrUse;
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use torvyn_resources::{DefaultResourceManager, OwnerId};
+use torvyn_resources::{DefaultResourceManager, OwnerId, PayloadRef};
 use torvyn_security::{SocketUse, WasiConfiguration};
 use torvyn_types::{BufferHandle, ComponentId, FlowId, ResourceId, TraceContext};
 
@@ -107,6 +114,18 @@ pub(crate) struct HostState {
     /// guest's `flow-context` accessors report empty identifiers, which is
     /// the W3C representation of "no trace".
     pub(crate) trace_context: Option<TraceContext>,
+
+    /// The payload bytes this component's last `read` or `read-all` returned.
+    ///
+    /// A host function returns before Wasmtime copies its result into the
+    /// guest, so the bytes have to be held somewhere that outlives the
+    /// function. They are held here, which keeps them in place even if their
+    /// buffer is reclaimed from another thread in the meantime.
+    ///
+    /// One is enough: by the time the guest can call `read` again it has its
+    /// copy of the last result. What the last read of a call leaves here,
+    /// [`Self::end_loan`] gives back when that call ends.
+    lent: Option<PayloadRef>,
 
     /// WASI Preview-2 sandbox context, built from the component's resolved
     /// [`WasiConfiguration`] by [`build_wasi_ctx`].
@@ -258,6 +277,7 @@ impl HostState {
             resources,
             flow_id,
             trace_context: None,
+            lent: None,
             wasi,
         }
     }
@@ -294,6 +314,18 @@ impl HostState {
     pub(crate) fn component_owner(&self) -> OwnerId {
         OwnerId::Component(self.component_id)
     }
+
+    /// Give back the payload bytes lent to this component, if any are.
+    ///
+    /// Called when a guest call ends, however it ends, and before the buffers
+    /// the call was given are released. Their memory then returns to the pool
+    /// as they are, rather than when the component next reads something.
+    ///
+    /// # HOT PATH — called per guest invocation.
+    #[inline]
+    pub(crate) fn end_loan(&mut self) {
+        self.lent = None;
+    }
 }
 
 impl WasiView for HostState {
@@ -325,6 +357,9 @@ impl Drop for HostState {
     /// per-component, so a drop-time sweep could not see buffers that had
     /// already moved downstream, and it would run only when the whole
     /// store is torn down rather than as each element is consumed.
+    ///
+    /// Payload bytes on loan to the component are not a buffer, and the field
+    /// that holds them gives them back as it goes.
     fn drop(&mut self) {
         // Intentionally empty — see method-level comment.
     }
@@ -357,61 +392,67 @@ pub struct HostMutableBuffer {
 pub struct HostFlowContext;
 
 // ---------------------------------------------------------------------------
-// types::Host — the imported `types` interface
+// The imported `types` interface
 // ---------------------------------------------------------------------------
 
-impl wit_types::Host for HostState {}
-
-impl wit_types::HostBuffer for HostState {
-    async fn size(&mut self, h: Resource<HostBuffer>) -> wasmtime::Result<u64> {
-        let buf = self.table.get(&h)?;
+/// `resource buffer`.
+impl HostState {
+    /// `buffer.size`
+    pub(crate) fn buffer_size(&self, h: &Resource<HostBuffer>) -> wasmtime::Result<u64> {
+        let buf = self.table.get(h)?;
         let len = self.resources.payload_len(buf.handle).map_err(map_err)?;
-        Ok(len as u64)
+        Ok(u64::from(len))
     }
 
-    async fn content_type(&mut self, h: Resource<HostBuffer>) -> wasmtime::Result<String> {
-        let buf = self.table.get(&h)?;
+    /// `buffer.content-type`
+    pub(crate) fn buffer_content_type(&self, h: &Resource<HostBuffer>) -> wasmtime::Result<String> {
+        let buf = self.table.get(h)?;
         self.resources.content_type(buf.handle).map_err(map_err)
     }
 
-    async fn read(
+    /// `buffer.read`
+    ///
+    /// The bytes returned are the buffer's own, lent until the next read or
+    /// the end of the guest call.
+    pub(crate) fn buffer_read(
         &mut self,
-        h: Resource<HostBuffer>,
+        h: &Resource<HostBuffer>,
         offset: u64,
         len: u64,
-    ) -> wasmtime::Result<Vec<u8>> {
-        let buf = self.table.get(&h)?;
-        let handle = buf.handle;
-        let owner = buf.owner;
+    ) -> wasmtime::Result<&[u8]> {
+        let handle = self.table.get(h)?.handle;
         let total = self.resources.payload_len(handle).map_err(map_err)?;
         let (offset, len) = clamp_read_range(offset, len, total);
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        self.resources
-            .read_payload(handle, owner, offset, len, self.flow_id)
-            .map_err(map_err)
+        self.lend(handle, offset, len)
     }
 
-    async fn read_all(&mut self, h: Resource<HostBuffer>) -> wasmtime::Result<Vec<u8>> {
-        let buf = self.table.get(&h)?;
-        let handle = buf.handle;
-        let owner = buf.owner;
+    /// `buffer.read-all`
+    ///
+    /// As [`Self::buffer_read`], for the whole payload.
+    pub(crate) fn buffer_read_all(&mut self, h: &Resource<HostBuffer>) -> wasmtime::Result<&[u8]> {
+        let handle = self.table.get(h)?.handle;
         let total = self.resources.payload_len(handle).map_err(map_err)?;
-        if total == 0 {
-            return Ok(Vec::new());
-        }
-        self.resources
-            .read_payload(handle, owner, 0, total, self.flow_id)
-            .map_err(map_err)
+        self.lend(handle, 0, total)
     }
 
-    async fn drop(&mut self, h: Resource<HostBuffer>) -> wasmtime::Result<()> {
-        // wasmtime fires this when the guest drops an owned `buffer`
-        // handle without returning it. Release the underlying manager
-        // entry — unless the wrapper points at the freeze sentinel (the
-        // manager side is already owned by the corresponding mutable
-        // wrapper that's still in the table; nothing to do here).
+    /// Lend part of a payload to the guest, in place of what was lent last.
+    ///
+    /// An empty read moves nothing, so it lends nothing and records no copy.
+    fn lend(&mut self, handle: BufferHandle, offset: u32, len: u32) -> wasmtime::Result<&[u8]> {
+        self.end_loan();
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let lent = self
+            .resources
+            .lend_payload(handle, offset, len, self.flow_id)
+            .map_err(map_err)?;
+        Ok(self.lent.insert(lent))
+    }
+
+    /// Called by Wasmtime when the guest drops an owned `buffer` handle
+    /// without returning it. Releases the underlying manager entry.
+    pub(crate) fn buffer_drop(&mut self, h: Resource<HostBuffer>) -> wasmtime::Result<()> {
         let buf: HostBuffer = self.table.delete(h)?;
         if buf.handle == FROZEN_SENTINEL {
             return Ok(());
@@ -422,75 +463,79 @@ impl wit_types::HostBuffer for HostState {
     }
 }
 
-impl wit_types::HostMutableBuffer for HostState {
-    async fn write(
-        &mut self,
-        h: Resource<HostMutableBuffer>,
+/// `resource mutable-buffer`.
+impl HostState {
+    /// `mutable-buffer.write`
+    ///
+    /// `bytes` are the guest's, where they lie in its memory.
+    pub(crate) fn mutable_buffer_write(
+        &self,
+        h: &Resource<HostMutableBuffer>,
         offset: u64,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> wasmtime::Result<Result<(), wit_types::BufferError>> {
-        let buf = self.table.get(&h)?;
-        let handle = buf.handle;
-        let owner = buf.owner;
-        let off = match u32::try_from(offset) {
-            Ok(v) => v,
-            Err(_) => return Ok(Err(wit_types::BufferError::OutOfBounds)),
+        let buf = self.table.get(h)?;
+        let Ok(offset) = u32::try_from(offset) else {
+            return Ok(Err(wit_types::BufferError::OutOfBounds));
         };
-        match self
+        Ok(self
             .resources
-            .write_payload(handle, owner, off, &bytes, self.flow_id)
-        {
-            Ok(()) => Ok(Ok(())),
-            Err(e) => Ok(Err(buffer_error_from(e))),
-        }
+            .write_payload(buf.handle, buf.owner, offset, bytes, self.flow_id)
+            .map_err(buffer_error_from))
     }
 
-    async fn append(
-        &mut self,
-        h: Resource<HostMutableBuffer>,
-        bytes: Vec<u8>,
+    /// `mutable-buffer.append`
+    ///
+    /// As [`Self::mutable_buffer_write`], at the end of the payload.
+    pub(crate) fn mutable_buffer_append(
+        &self,
+        h: &Resource<HostMutableBuffer>,
+        bytes: &[u8],
     ) -> wasmtime::Result<Result<(), wit_types::BufferError>> {
-        let buf = self.table.get(&h)?;
-        let handle = buf.handle;
-        let owner = buf.owner;
-        let len = self.resources.payload_len(handle).map_err(map_err)?;
-        match self
+        let buf = self.table.get(h)?;
+        let end = self.resources.payload_len(buf.handle).map_err(map_err)?;
+        Ok(self
             .resources
-            .write_payload(handle, owner, len, &bytes, self.flow_id)
-        {
-            Ok(()) => Ok(Ok(())),
-            Err(e) => Ok(Err(buffer_error_from(e))),
-        }
+            .write_payload(buf.handle, buf.owner, end, bytes, self.flow_id)
+            .map_err(buffer_error_from))
     }
 
-    async fn size(&mut self, h: Resource<HostMutableBuffer>) -> wasmtime::Result<u64> {
-        let buf = self.table.get(&h)?;
+    /// `mutable-buffer.size`
+    pub(crate) fn mutable_buffer_size(
+        &self,
+        h: &Resource<HostMutableBuffer>,
+    ) -> wasmtime::Result<u64> {
+        let buf = self.table.get(h)?;
         let len = self.resources.payload_len(buf.handle).map_err(map_err)?;
-        Ok(len as u64)
+        Ok(u64::from(len))
     }
 
-    async fn capacity(&mut self, h: Resource<HostMutableBuffer>) -> wasmtime::Result<u64> {
-        let buf = self.table.get(&h)?;
+    /// `mutable-buffer.capacity`
+    pub(crate) fn mutable_buffer_capacity(
+        &self,
+        h: &Resource<HostMutableBuffer>,
+    ) -> wasmtime::Result<u64> {
+        let buf = self.table.get(h)?;
         let info = self.resources.inspect(buf.handle).map_err(map_err)?;
-        Ok(info.payload_capacity as u64)
+        Ok(u64::from(info.payload_capacity))
     }
 
-    async fn set_content_type(
-        &mut self,
-        h: Resource<HostMutableBuffer>,
-        content_type: String,
+    /// `mutable-buffer.set-content-type`
+    pub(crate) fn mutable_buffer_set_content_type(
+        &self,
+        h: &Resource<HostMutableBuffer>,
+        content_type: &str,
     ) -> wasmtime::Result<()> {
-        let buf = self.table.get(&h)?;
-        let handle = buf.handle;
-        let owner = buf.owner;
+        let buf = self.table.get(h)?;
         self.resources
-            .set_content_type(handle, owner, &content_type)
+            .set_content_type(buf.handle, buf.owner, content_type)
             .map_err(map_err)
     }
 
-    async fn freeze(
+    /// `mutable-buffer.freeze`
+    pub(crate) fn mutable_buffer_freeze(
         &mut self,
-        h: Resource<HostMutableBuffer>,
+        h: &Resource<HostMutableBuffer>,
     ) -> wasmtime::Result<Resource<HostBuffer>> {
         // `freeze` is a host-side relabel: the manager owns the bytes and
         // the WIT semantics ("mutable-buffer handle is consumed; an
@@ -500,9 +545,8 @@ impl wit_types::HostMutableBuffer for HostState {
         // manager-wide `BufferHandle`". The manager's state machine sees
         // no transition — the buffer remains owned by the component.
         //
-        // wit-bindgen 0.41 generates `freeze` with a *borrowed* `self_`
-        // (resource methods default to borrow). We cannot `delete` a
-        // borrowed handle, so instead:
+        // `freeze` is a resource method, so the guest passes a *borrowed*
+        // `self`. We cannot `delete` a borrowed handle, so instead:
         //   1. Read the manager-wide handle + owner via `get`.
         //   2. Mark the mutable entry as "frozen" by zeroing its handle —
         //      the eventual host-side `drop` callback then skips the
@@ -510,7 +554,7 @@ impl wit_types::HostMutableBuffer for HostState {
         //      the new `HostBuffer` wrapper.)
         //   3. Push a fresh `HostBuffer` wrapper and return that.
         let (handle, owner) = {
-            let mb = self.table.get_mut(&h)?;
+            let mb = self.table.get_mut(h)?;
             let result = (mb.handle, mb.owner);
             mb.handle = FROZEN_SENTINEL;
             result
@@ -523,12 +567,14 @@ impl wit_types::HostMutableBuffer for HostState {
         Ok(resource)
     }
 
-    async fn drop(&mut self, h: Resource<HostMutableBuffer>) -> wasmtime::Result<()> {
-        // wasmtime fires this when the guest drops an owned
-        // `mutable-buffer` handle. The wrapper points at the freeze
-        // sentinel when `freeze` already handed manager ownership off to
-        // a new immutable wrapper; in that case there is nothing to
-        // release here.
+    /// Called by Wasmtime when the guest drops an owned `mutable-buffer`
+    /// handle. The wrapper points at the freeze sentinel when `freeze` already
+    /// handed manager ownership off to a new immutable wrapper; in that case
+    /// there is nothing to release here.
+    pub(crate) fn mutable_buffer_drop(
+        &mut self,
+        h: Resource<HostMutableBuffer>,
+    ) -> wasmtime::Result<()> {
         let buf: HostMutableBuffer = self.table.delete(h)?;
         if buf.handle == FROZEN_SENTINEL {
             return Ok(());
@@ -539,43 +585,47 @@ impl wit_types::HostMutableBuffer for HostState {
     }
 }
 
-impl wit_types::HostFlowContext for HostState {
-    /// The flow's W3C trace id, lower-case hex, or an empty string when the
-    /// flow is not being traced.
-    async fn trace_id(&mut self, _h: Resource<HostFlowContext>) -> wasmtime::Result<String> {
-        Ok(self
-            .trace_context
+/// `resource flow-context`.
+impl HostState {
+    /// `flow-context.trace-id`: the flow's W3C trace id, lower-case hex, or an
+    /// empty string when the flow is not being traced.
+    pub(crate) fn flow_context_trace_id(&self) -> String {
+        self.trace_context
             .map(|ctx| ctx.trace_id.to_string())
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
-    /// The flow's root span id, lower-case hex, or an empty string when the
-    /// flow is not being traced.
+    /// `flow-context.span-id`: the flow's root span id, lower-case hex, or an
+    /// empty string when the flow is not being traced.
     ///
     /// This is the span the host records the component's own invocation spans
     /// under, so a guest that emits its own telemetry should use it as the
     /// parent.
-    async fn span_id(&mut self, _h: Resource<HostFlowContext>) -> wasmtime::Result<String> {
-        Ok(self
-            .trace_context
+    pub(crate) fn flow_context_span_id(&self) -> String {
+        self.trace_context
             .map(|ctx| ctx.span_id.to_string())
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
-    /// Per-invocation deadline. Not yet plumbed: the reactor enforces
+    /// `flow-context.deadline-ns`. Not yet plumbed: the reactor enforces
     /// `component_invocation_timeout` host-side rather than surfacing a
     /// budget to the guest, so this reports 0 ("no deadline") rather than a
     /// value a component could act on.
-    async fn deadline_ns(&mut self, _h: Resource<HostFlowContext>) -> wasmtime::Result<u64> {
-        Ok(0)
+    pub(crate) fn flow_context_deadline_ns(&self) -> u64 {
+        0
     }
 
-    /// The reactor-assigned flow id this component is running under.
-    async fn flow_id(&mut self, _h: Resource<HostFlowContext>) -> wasmtime::Result<String> {
-        Ok(self.flow_id.to_string())
+    /// `flow-context.flow-id`: the reactor-assigned flow id this component is
+    /// running under.
+    pub(crate) fn flow_context_flow_id(&self) -> String {
+        self.flow_id.to_string()
     }
 
-    async fn drop(&mut self, h: Resource<HostFlowContext>) -> wasmtime::Result<()> {
+    /// Called by Wasmtime when the guest drops an owned `flow-context`.
+    pub(crate) fn flow_context_drop(
+        &mut self,
+        h: Resource<HostFlowContext>,
+    ) -> wasmtime::Result<()> {
         self.table.delete(h)?;
         Ok(())
     }
@@ -842,10 +892,9 @@ mod tests {
             .expect("trap-free")
             .expect("allocator success");
         let bytes = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let inner =
-            <HostState as wit_types::HostMutableBuffer>::write(&mut state, resource, 0, bytes)
-                .await
-                .expect("trap-free");
+        let inner = state
+            .mutable_buffer_write(&resource, 0, &bytes)
+            .expect("trap-free");
         assert!(inner.is_ok());
 
         let stats = resources.flow_copy_stats(flow);
@@ -867,22 +916,14 @@ mod tests {
             .expect("allocator success");
         let mb_handle = state.table.get(&mb_resource).expect("entry present").handle;
 
-        <HostState as wit_types::HostMutableBuffer>::write(
-            &mut state,
-            Resource::new_own(mb_resource.rep()),
-            0,
-            vec![0xAA; 16],
-        )
-        .await
-        .expect("trap-free")
-        .expect("write success");
+        state
+            .mutable_buffer_write(&mb_resource, 0, &[0xAA; 16])
+            .expect("trap-free")
+            .expect("write success");
 
-        let immutable = <HostState as wit_types::HostMutableBuffer>::freeze(
-            &mut state,
-            Resource::new_own(mb_resource.rep()),
-        )
-        .await
-        .expect("trap-free");
+        let immutable = state
+            .mutable_buffer_freeze(&mb_resource)
+            .expect("trap-free");
 
         let entry = state.table.get(&immutable).expect("immutable entry");
         assert_eq!(
@@ -914,34 +955,98 @@ mod tests {
             .await
             .expect("trap-free")
             .expect("allocator success");
-        <HostState as wit_types::HostMutableBuffer>::write(
-            &mut state,
-            Resource::new_own(mb_resource.rep()),
-            0,
-            vec![0xCC; 16],
-        )
-        .await
-        .expect("trap-free")
-        .expect("write success");
+        state
+            .mutable_buffer_write(&mb_resource, 0, &[0xCC; 16])
+            .expect("trap-free")
+            .expect("write success");
 
-        let immutable = <HostState as wit_types::HostMutableBuffer>::freeze(
-            &mut state,
-            Resource::new_own(mb_resource.rep()),
-        )
-        .await
-        .expect("trap-free");
+        let immutable = state
+            .mutable_buffer_freeze(&mb_resource)
+            .expect("trap-free");
 
-        let read_back = <HostState as wit_types::HostBuffer>::read_all(
-            &mut state,
-            Resource::new_own(immutable.rep()),
-        )
-        .await
-        .expect("trap-free");
-        assert_eq!(read_back, vec![0xCC; 16]);
+        let read_back = state.buffer_read_all(&immutable).expect("trap-free");
+        assert_eq!(read_back, [0xCC; 16]);
 
         let stats = resources.flow_copy_stats(flow);
         assert_eq!(stats.total_copy_ops, 2);
         assert_eq!(stats.total_payload_bytes, 32);
+    }
+
+    /// Offsets and lengths arrive as the contract's `u64`, and a buffer holds
+    /// less than a `u32` can count, so most of their range is out of range.
+    #[tokio::test]
+    async fn host_state_handles_offsets_no_buffer_reaches() {
+        const FAR: u64 = u32::MAX as u64 + 1;
+        let mut state = test_state(7, 7);
+        let buffer = state.allocate(256).await.expect("trap-free").expect("ok");
+
+        for offset in [FAR, FAR + 1, u64::MAX] {
+            assert!(
+                matches!(
+                    state.mutable_buffer_write(&buffer, offset, &[1]),
+                    Ok(Err(wit_types::BufferError::OutOfBounds))
+                ),
+                "a write at {offset}"
+            );
+        }
+        assert_eq!(state.mutable_buffer_size(&buffer).expect("size"), 0);
+
+        state
+            .mutable_buffer_append(&buffer, &[1, 2, 3])
+            .expect("trap-free")
+            .expect("append");
+        let frozen = state.mutable_buffer_freeze(&buffer).expect("freeze");
+        for (offset, len, expected) in [
+            (0, u64::MAX, &[1, 2, 3][..]),
+            (1, FAR, &[2, 3]),
+            (FAR, 1, &[]),
+            (FAR + 1, FAR, &[]),
+            (u64::MAX, u64::MAX, &[]),
+        ] {
+            assert_eq!(
+                state.buffer_read(&frozen, offset, len).expect("trap-free"),
+                expected,
+                "read({offset}, {len})"
+            );
+        }
+    }
+
+    /// What a read returns is the buffer's own memory, held until the next
+    /// read or the end of the call.
+    #[tokio::test]
+    async fn host_state_holds_one_loan_at_a_time() {
+        let mut state = test_state(7, 7);
+        let mut frozen = Vec::new();
+        for byte in [1, 2] {
+            let buffer = state.allocate(64).await.expect("trap-free").expect("ok");
+            state
+                .mutable_buffer_write(&buffer, 0, &[byte; 64])
+                .expect("trap-free")
+                .expect("write");
+            frozen.push(state.mutable_buffer_freeze(&buffer).expect("freeze"));
+        }
+        // A buffer that is released goes back to its pool once it is not lent.
+        let resources = Arc::clone(&state.resources);
+        let free = || {
+            resources
+                .pool_metrics(torvyn_resources::PoolTier::Small)
+                .available
+        };
+        let before = free();
+        let (second, first) = (frozen.pop().expect("two"), frozen.pop().expect("two"));
+
+        assert_eq!(state.buffer_read_all(&first).expect("read"), [1; 64]);
+        state.buffer_drop(first).expect("drop");
+        assert_eq!(free(), before, "the first is released, and still lent");
+
+        assert_eq!(state.buffer_read_all(&second).expect("read"), [2; 64]);
+        state.buffer_drop(second).expect("drop");
+        assert_eq!(free(), before + 1, "the second read ended the first loan");
+
+        state.end_loan();
+        assert_eq!(free(), before + 2);
+        state.end_loan();
+        assert_eq!(free(), before + 2, "there is nothing left to give back");
     }
 
     #[tokio::test]
@@ -956,9 +1061,7 @@ mod tests {
             .expect("allocator success");
         assert_eq!(resources.live_resource_count(), 1);
 
-        <HostState as wit_types::HostMutableBuffer>::drop(&mut state, mb_resource)
-            .await
-            .expect("trap-free");
+        state.mutable_buffer_drop(mb_resource).expect("trap-free");
 
         assert_eq!(resources.live_resource_count(), 0);
     }

@@ -37,6 +37,36 @@ use crate::types::{
 };
 use crate::wit_bindings::data_sink::torvyn::streaming::types as wit_types;
 
+/// One call into a component, from its fuel to the end of what it was lent.
+///
+/// Every guest entry point is called through one of these. It begins by
+/// resetting the component's fuel, and when it is dropped it gives back the
+/// payload bytes the component was lent during the call
+/// ([`HostState::end_loan`]).
+///
+/// That happens on drop so that it happens to every call: one that returned,
+/// one that trapped, and one that never finished, because the reactor stopped
+/// waiting for it and dropped the future it was running in.
+struct GuestCall<'a> {
+    state: &'a mut WasmtimeInstanceState,
+}
+
+impl<'a> GuestCall<'a> {
+    /// # HOT PATH — called per guest invocation.
+    #[inline]
+    fn begin(state: &'a mut WasmtimeInstanceState) -> Self {
+        WasmtimeInvoker::refuel(state);
+        Self { state }
+    }
+}
+
+impl Drop for GuestCall<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.state.store.data_mut().end_loan();
+    }
+}
+
 /// Wasmtime-based component invoker.
 ///
 /// Dispatches each hot-path call to the bindgen-typed wrapper that was
@@ -72,15 +102,15 @@ impl WasmtimeInvoker {
 
     /// Reset a component's fuel to its per-invocation budget.
     ///
-    /// Called before every guest entry point. `default_fuel` is documented as a
-    /// budget *per component invocation*: it bounds how much a single call may
-    /// execute before Wasmtime preempts it. Wasmtime's fuel counter is
-    /// monotonically consumed and is never replenished on its own — the async
-    /// yield interval only yields, it does not add fuel — so without this reset
-    /// the initial allocation would act as a per-*lifetime* cap. A healthy
-    /// component would then trap with `Trap::OutOfFuel` once its cumulative
-    /// consumption crossed the budget, ending a long-running flow after a
-    /// bounded number of elements.
+    /// Called before every guest entry point, by [`GuestCall::begin`].
+    /// `default_fuel` is documented as a budget *per component invocation*: it
+    /// bounds how much a single call may execute before Wasmtime preempts it.
+    /// Wasmtime's fuel counter is monotonically consumed and is never
+    /// replenished on its own — the async yield interval only yields, it does
+    /// not add fuel — so without this reset the initial allocation would act as
+    /// a per-*lifetime* cap. A healthy component would then trap with
+    /// `Trap::OutOfFuel` once its cumulative consumption crossed the budget,
+    /// ending a long-running flow after a bounded number of elements.
     ///
     /// A zero budget means fuel budgeting is disabled for this store, in which
     /// case this is a no-op.
@@ -317,24 +347,23 @@ impl ComponentInvoker for WasmtimeInvoker {
         component_id: ComponentId,
     ) -> Result<Option<OutputElement>, ProcessError> {
         let state = Self::wasmtime_state(instance)?;
-        Self::refuel(state);
-        let outer = {
-            let bindings = match &state.bindings {
-                Some(WitBindings::DataSource(b)) => b,
-                _ => {
-                    return Err(ProcessError::Internal(format!(
-                        "Component {component_id} is not a data-source — `pull` is not exported"
-                    )));
-                }
-            };
-            bindings
-                .torvyn_streaming_source()
-                .call_pull(&mut state.store)
-                .await
-                .map_err(|e| Self::convert_wasm_error(e, component_id, "pull"))?
-        };
+        let call = GuestCall::begin(state);
 
-        match outer {
+        let outer = match &call.state.bindings {
+            Some(WitBindings::DataSource(b)) => {
+                b.torvyn_streaming_source()
+                    .call_pull(&mut call.state.store)
+                    .await
+            }
+            _ => {
+                return Err(ProcessError::Internal(format!(
+                    "Component {component_id} is not a data-source — `pull` is not exported"
+                )));
+            }
+        };
+        drop(call);
+
+        match outer.map_err(|e| Self::convert_wasm_error(e, component_id, "pull"))? {
             Ok(Some(out)) => {
                 let host_state = state.store.data_mut();
                 Self::convert_output_element(host_state, out, component_id).map(Some)
@@ -352,12 +381,12 @@ impl ComponentInvoker for WasmtimeInvoker {
         element: StreamElement,
     ) -> Result<ProcessResult, ProcessError> {
         let state = Self::wasmtime_state(instance)?;
-        Self::refuel(state);
+        let call = GuestCall::begin(state);
 
         // Reject unsupported archetypes before marshalling, so no
         // resource-table entry is created for a call that cannot be made.
         if !matches!(
-            state.bindings,
+            call.state.bindings,
             Some(WitBindings::Transform(_)) | Some(WitBindings::ManagedTransform(_))
         ) {
             return Err(ProcessError::Internal(format!(
@@ -366,22 +395,25 @@ impl ComponentInvoker for WasmtimeInvoker {
         }
 
         let (wit_element, input_rep) =
-            Self::to_wit_stream_element(state.store.data_mut(), &element)
+            Self::to_wit_stream_element(call.state.store.data_mut(), &element)
                 .map_err(|e| ProcessError::Internal(format!("stream-element marshal: {e}")))?;
 
-        let outer = match &state.bindings {
+        let outer = match &call.state.bindings {
             Some(WitBindings::Transform(b)) => {
                 b.torvyn_streaming_processor()
-                    .call_process(&mut state.store, &wit_element)
+                    .call_process(&mut call.state.store, &wit_element)
                     .await
             }
             Some(WitBindings::ManagedTransform(b)) => {
                 b.torvyn_streaming_processor()
-                    .call_process(&mut state.store, &wit_element)
+                    .call_process(&mut call.state.store, &wit_element)
                     .await
             }
             _ => unreachable!("archetype was checked before marshalling"),
         };
+        // Before the reclaim below, which could not return the input's memory
+        // to the pool while the component still had it on loan.
+        drop(call);
 
         // The guest's borrow ends when the call returns, so reclaim the
         // input on every path — a component error must not leak the
@@ -413,28 +445,30 @@ impl ComponentInvoker for WasmtimeInvoker {
         element: StreamElement,
     ) -> Result<BackpressureSignal, ProcessError> {
         let state = Self::wasmtime_state(instance)?;
-        Self::refuel(state);
+        let call = GuestCall::begin(state);
 
         // Reject unsupported archetypes before marshalling, so no
         // resource-table entry is created for a call that cannot be made.
-        if !matches!(state.bindings, Some(WitBindings::DataSink(_))) {
+        if !matches!(call.state.bindings, Some(WitBindings::DataSink(_))) {
             return Err(ProcessError::Internal(format!(
                 "Component {component_id} is not a data-sink — `push` is not exported"
             )));
         }
 
         let (wit_element, input_rep) =
-            Self::to_wit_stream_element(state.store.data_mut(), &element)
+            Self::to_wit_stream_element(call.state.store.data_mut(), &element)
                 .map_err(|e| ProcessError::Internal(format!("stream-element marshal: {e}")))?;
 
-        let outer = match &state.bindings {
+        let outer = match &call.state.bindings {
             Some(WitBindings::DataSink(b)) => {
                 b.torvyn_streaming_sink()
-                    .call_push(&mut state.store, &wit_element)
+                    .call_push(&mut call.state.store, &wit_element)
                     .await
             }
             _ => unreachable!("archetype was checked before marshalling"),
         };
+        // Before the reclaim below, as in `invoke_process`.
+        drop(call);
 
         // A sink is the end of the line: nothing downstream can observe the
         // element, so this is where its buffer returns to the pool. Reclaim
@@ -457,13 +491,12 @@ impl ComponentInvoker for WasmtimeInvoker {
         instance: &mut ComponentInstance,
         component_id: ComponentId,
     ) -> Result<(), ProcessError> {
-        let state = Self::wasmtime_state(instance)?;
-        Self::refuel(state);
+        let call = GuestCall::begin(Self::wasmtime_state(instance)?);
 
-        let outer = match &state.bindings {
+        let outer = match &call.state.bindings {
             Some(WitBindings::DataSink(b)) => {
                 b.torvyn_streaming_sink()
-                    .call_complete(&mut state.store)
+                    .call_complete(&mut call.state.store)
                     .await
             }
             _ => {
@@ -552,23 +585,22 @@ impl ComponentInvoker for WasmtimeInvoker {
         component_id: ComponentId,
         config: &str,
     ) -> Result<(), ProcessError> {
-        let state = Self::wasmtime_state(instance)?;
-        Self::refuel(state);
+        let call = GuestCall::begin(Self::wasmtime_state(instance)?);
 
-        let outer = match &state.bindings {
+        let outer = match &call.state.bindings {
             Some(WitBindings::DataSink(b)) => {
                 b.torvyn_streaming_lifecycle()
-                    .call_init(&mut state.store, config)
+                    .call_init(&mut call.state.store, config)
                     .await
             }
             Some(WitBindings::DataSource(b)) => {
                 b.torvyn_streaming_lifecycle()
-                    .call_init(&mut state.store, config)
+                    .call_init(&mut call.state.store, config)
                     .await
             }
             Some(WitBindings::ManagedTransform(b)) => {
                 b.torvyn_streaming_lifecycle()
-                    .call_init(&mut state.store, config)
+                    .call_init(&mut call.state.store, config)
                     .await
             }
             // `transform` has no lifecycle export, and a component with no
@@ -591,15 +623,13 @@ impl ComponentInvoker for WasmtimeInvoker {
         component_id: ComponentId,
         signal: BackpressureSignal,
     ) -> Result<(), ProcessError> {
-        let state = Self::wasmtime_state(instance)?;
-
-        Self::refuel(state);
+        let call = GuestCall::begin(Self::wasmtime_state(instance)?);
 
         // Only a source exports this. Anything else is a stage the driver
         // should not have selected, and silently doing nothing is right: the
         // scheduler has already applied the backpressure that matters.
         let outer = {
-            let Some(WitBindings::DataSource(bindings)) = &state.bindings else {
+            let Some(WitBindings::DataSource(bindings)) = &call.state.bindings else {
                 // Not a source, so it exports no hook. This is not a failure:
                 // the scheduler has already applied the backpressure that
                 // matters, and the driver only calls this for source stages.
@@ -608,7 +638,7 @@ impl ComponentInvoker for WasmtimeInvoker {
             bindings
                 .torvyn_streaming_source()
                 .call_notify_backpressure(
-                    &mut state.store,
+                    &mut call.state.store,
                     Self::to_wit_backpressure_signal(signal),
                 )
                 .await
@@ -622,22 +652,22 @@ impl ComponentInvoker for WasmtimeInvoker {
             Ok(s) => s,
             Err(_) => return,
         };
-        Self::refuel(state);
+        let call = GuestCall::begin(state);
 
-        let outer = match &state.bindings {
+        let outer = match &call.state.bindings {
             Some(WitBindings::DataSink(b)) => {
                 b.torvyn_streaming_lifecycle()
-                    .call_teardown(&mut state.store)
+                    .call_teardown(&mut call.state.store)
                     .await
             }
             Some(WitBindings::DataSource(b)) => {
                 b.torvyn_streaming_lifecycle()
-                    .call_teardown(&mut state.store)
+                    .call_teardown(&mut call.state.store)
                     .await
             }
             Some(WitBindings::ManagedTransform(b)) => {
                 b.torvyn_streaming_lifecycle()
-                    .call_teardown(&mut state.store)
+                    .call_teardown(&mut call.state.store)
                     .await
             }
             Some(WitBindings::Transform(_)) | None => return,

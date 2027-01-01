@@ -27,6 +27,7 @@ use crate::types::{
     ComponentInterfaces, ComponentLimits, ImportBindings, ImportBindingsInner,
     WasmtimeInstanceState, WitBindings,
 };
+use crate::types_interface;
 use crate::wit_bindings;
 
 /// Wasmtime-based Wasm engine implementation.
@@ -308,11 +309,10 @@ impl WasmtimeEngine {
     /// The linker carries two unrelated import groups:
     ///
     /// 1. **Torvyn streaming imports** — the `torvyn:streaming/types`
-    ///    and `torvyn:streaming/buffer-allocator` interfaces. We wire
-    ///    them via the `data-source` world's bindgen because its
-    ///    import set is a strict superset of every other archetype's;
-    ///    unused entries are harmless for components that import a
-    ///    subset.
+    ///    and `torvyn:streaming/buffer-allocator` interfaces. Between
+    ///    them these are everything the four worlds import, so one
+    ///    linker serves every archetype; unused entries are harmless
+    ///    for components that import a subset.
     /// 2. **WASI Preview-2 imports** — guest components produced by
     ///    `cargo-component`, TinyGo, and `componentize-py` link to
     ///    WASI Preview-2 via their language runtimes even when the
@@ -335,11 +335,13 @@ impl WasmtimeEngine {
         let mut linker: Linker<HostState> = Linker::new(&self.engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .expect("wasmtime-wasi p2 add_to_linker_async must succeed for an empty linker");
-        wit_bindings::data_source::DataSource::add_to_linker::<_, HasSelf<HostState>>(
-            &mut linker,
-            |state| state,
-        )
-        .expect("host trait impls cover every imported function declared in the data-source world");
+        types_interface::add_to_linker(&mut linker)
+            .expect("`torvyn:streaming/types` is registered once, in a linker without it");
+        wit_bindings::data_source::torvyn::streaming::buffer_allocator::add_to_linker::<
+            _,
+            HasSelf<HostState>,
+        >(&mut linker, |state| state)
+        .expect("`torvyn:streaming/buffer-allocator` is registered once, in a linker without it");
         linker
     }
 

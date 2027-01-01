@@ -215,7 +215,7 @@ Torvyn is deliberately not marketed as "zero-copy." The WebAssembly Component Mo
 "Ownership-aware" means something more precise and more useful:
 
 - **The runtime knows who owns every buffer at all times.** There is never ambiguity about which entity is responsible for a buffer.
-- **Every copy is intentional, measured, and attributed.** You can run `torvyn bench` and see exactly how many bytes were copied, at which component boundary, and for what reason.
+- **Every payload copy is intentional and measured.** A read or a write of a payload is one copy, straight between the component's memory and the host buffer, and the host records it. `torvyn trace` reports how many there were and how many bytes they moved.
 - **Unnecessary copies are eliminated.** When a buffer passes through a component that only inspects metadata (content-type, size, sequence number), no payload copy occurs. The component receives an opaque handle, and the payload bytes never leave host memory. This is the handle-pass fast path — Torvyn's most valuable optimization.
 - **Copies that cannot be eliminated are bounded and predictable.** The maximum number of copies per pipeline stage is known at design time from the contract: a processor that reads and writes payload data incurs exactly two copies (read + write). This is a fixed, measurable cost.
 
@@ -223,40 +223,33 @@ This is a more industrially credible foundation than promising universal zero-co
 
 ## How Copy Accounting Works
 
-Every copy operation in Torvyn produces a `TransferRecord` that captures when the copy occurred, what resource was copied, the source and destination entities, the number of bytes, and why the copy was performed.
+The resource manager records every payload copy as it is made: the flow and the buffer it belongs to, how many bytes it moved, and in which direction.
 
 ```mermaid
 graph TD
-    Copy["Copy Operation"] --> TR["TransferRecord<br/><small>timestamp, resource_id,<br/>src, dst, bytes, reason</small>"]
+    R["buffer.read()<br/>buffer.read-all()"] -->|"HostToComponent"| Ledger
+    W["mutable-buffer.write()<br/>mutable-buffer.append()"] -->|"ComponentToHost"| Ledger
 
-    TR --> R1["MetadataMarshal<br/><small>~30-50 bytes<br/>Canonical ABI overhead</small>"]
-    TR --> R2["PayloadRead<br/><small>buffer.read() / read_all()<br/>Host → component memory</small>"]
-    TR --> R3["PayloadWrite<br/><small>mutable-buffer.append()<br/>Component → host memory</small>"]
-    TR --> R4["HostSerialize<br/><small>Host-initiated copy<br/>Export / serialization</small>"]
-
-    TR --> Agg["Aggregation"]
-    Agg --> FlowSum["Per-Flow Summary<br/><small>Total bytes, total ops<br/>Always-on, near-zero overhead</small>"]
-    Agg --> CompDet["Per-Component Detail<br/><small>Diagnostic mode or<br/>torvyn bench only</small>"]
+    Ledger["Copy Ledger<br/><small>one entry per call:<br/>flow, buffer, bytes, reason</small>"] --> FlowSum["Per-Flow Summary<br/><small>Total bytes, total copies,<br/>breakdown by reason</small>"]
 
     FlowSum --> Amp["Copy Amplification Metric<br/><small>total bytes copied ÷ total bytes produced<br/>0.0 = handle-pass only | ~2.0 = transform</small>"]
 
-    style Copy fill:#2563EB,stroke:#1D4ED8,color:#fff
-    style TR fill:#7C3AED,stroke:#6D28D9,color:#fff
-    style R1 fill:#6B7280,stroke:#4B5563,color:#fff
-    style R2 fill:#D97706,stroke:#B45309,color:#fff
-    style R3 fill:#D97706,stroke:#B45309,color:#fff
-    style R4 fill:#6B7280,stroke:#4B5563,color:#fff
+    style R fill:#D97706,stroke:#B45309,color:#fff
+    style W fill:#D97706,stroke:#B45309,color:#fff
+    style Ledger fill:#7C3AED,stroke:#6D28D9,color:#fff
     style Amp fill:#059669,stroke:#047857,color:#fff
 ```
 
-Copy reasons include:
+There are two reasons for a copy:
 
-- **MetadataMarshal** — The canonical ABI marshaled metadata (small, fixed-size, ~30-50 bytes) into component linear memory during a function call.
-- **PayloadRead** — A component called `buffer.read()` or `buffer.read-all()`, pulling payload bytes from host memory into component memory.
-- **PayloadWrite** — A component wrote data into a mutable buffer, copying bytes from component memory to host memory.
-- **HostSerialize** — The host initiated a copy for serialization or export purposes.
+- **`HostToComponent`** — A component called `buffer.read()` or `buffer.read-all()`. The bytes are copied from the host buffer into the component's memory.
+- **`ComponentToHost`** — A component called `mutable-buffer.write()` or `mutable-buffer.append()`. The bytes are copied from the component's memory into the host buffer.
 
-These records are aggregated at two levels. Per-flow summaries (total bytes copied, total copy operations, breakdown by reason) are maintained on every element with near-zero overhead. Per-component detailed records are available when running in diagnostic mode or during benchmarking.
+Each call is one copy, whatever the payload's size. `buffer-allocator.clone-into-mutable` copies a payload out of one host buffer and into another, and is recorded as one of each.
+
+The ledger is about payloads. The metadata that accompanies an element into a call, and copies a component makes within its own memory, are not in it.
+
+The records are aggregated per flow: total bytes copied, total copies, and a breakdown by reason, kept up to date on every element with near-zero overhead.
 
 The copy amplification metric — the ratio of total payload bytes copied to total payload bytes produced — provides a single number that characterizes pipeline efficiency. A metadata-routing pipeline might achieve 0.0 (no payload copies at all). A transform-heavy pipeline typically shows close to 2.0 (one read + one write per stage). Values significantly above 2.0 per stage indicate unnecessary copying that should be investigated.
 

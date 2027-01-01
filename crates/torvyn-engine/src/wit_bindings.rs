@@ -3,8 +3,8 @@
 //! Each world (`data-source`, `data-sink`, `transform`, `managed-transform`)
 //! gets its own submodule. The first invocation (`data_sink`) generates the
 //! canonical `torvyn::streaming::types` interface bindings; the subsequent
-//! invocations redirect to that module via `with:` so the generated `Host`
-//! traits are deduplicated and `HostState` only needs one implementation per
+//! invocations redirect to that module via `with:`, so that every world shares
+//! one set of types and `HostState` only needs one implementation per
 //! interface.
 //!
 //! The `data_source` invocation similarly produces the canonical
@@ -13,6 +13,12 @@
 //!
 //! All imports run async and are trappable so the host can surface allocation
 //! failures and resource-table errors as Wasm traps.
+//!
+//! Of the imports, the host registers `buffer_allocator` through these
+//! bindings and takes only the Rust types of `types` from them. Its functions
+//! are registered by `crate::types_interface`, whose signatures do not copy
+//! payloads on the way through; the `Host` traits generated here for `types`
+//! are not implemented.
 //!
 //! [`bindgen!`]: wasmtime::component::bindgen
 

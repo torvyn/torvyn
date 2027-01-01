@@ -9,6 +9,7 @@
 //!
 //! ## Key Types
 //! - [`DefaultResourceManager`] — the main entry point for all resource operations.
+//! - [`PayloadRef`] — payload bytes lent from a buffer, read without a copy.
 //! - [`OwnerId`] — identifies who owns a resource (Host, Component, or Transit).
 //! - [`PoolTier`] — buffer pool tier classification (Small, Medium, Large, Huge).
 //! - [`FlowCopyStatsSnapshot`] — per-flow copy accounting summary.
@@ -23,7 +24,8 @@
 //! ```
 
 #![deny(missing_docs)]
-// Unsafe code is isolated to the buffer module.
+// Unsafe code is confined to buffer memory: allocating it (`buffer`), pooling it
+// (`pool`), lending it (`lend`), and the table and manager that hold it.
 #![allow(unsafe_code)]
 
 mod error;
@@ -36,6 +38,9 @@ pub mod table;
 
 /// Host-side byte buffer allocation and access.
 pub mod buffer;
+
+/// Payload bytes lent out of a buffer.
+mod lend;
 
 /// Tiered buffer pool with Treiber stacks.
 pub mod pool;
@@ -59,6 +64,7 @@ pub use handle::{
     BufferFlags, ContentType, FlowResourceStats, OwnerId, PoolTier, ResourceEntry,
     ResourceReclaimed,
 };
+pub use lend::PayloadRef;
 pub use manager::{DefaultResourceManager, ResourceInspection, ResourceManagerConfig};
 pub use pool::{BufferPoolSet, TierConfig, TierMetrics};
 pub use table::ResourceTable;

@@ -24,6 +24,7 @@ use crate::handle::{
     BufferFlags, ContentType, FlowResourceStats, OwnerId, PoolTier, ResourceEntry,
     ResourceReclaimed,
 };
+use crate::lend::{BufferMemory, PayloadRef};
 use crate::pool::{BufferPoolSet, TierConfig};
 use crate::table::ResourceTable;
 use crate::{buffer, error, ownership};
@@ -140,6 +141,11 @@ impl DefaultResourceManager {
 
         let actual_capacity = tier.capacity().max(min_capacity);
 
+        // The table's reference to the memory, given up when the entry goes.
+        //
+        // SAFETY: The buffer was just allocated, and nothing else has it.
+        unsafe { buffer::init_refs(ptr) };
+
         // Create the resource entry
         let entry = ResourceEntry {
             generation: 0, // overwritten by table.insert
@@ -166,7 +172,11 @@ impl DefaultResourceManager {
         let resource_id = match inner.table.insert(entry) {
             Ok(id) => id,
             Err(e) => {
-                // Rollback: return buffer to pool and budget
+                // Rollback: return buffer to pool and budget. Nothing has
+                // been written to it, so there is nothing to scrub.
+                //
+                // SAFETY: `ptr` came from `self.pools` with these values, and
+                // the entry that would have held it was not inserted.
                 unsafe { self.pools.release(ptr, alloc_size, tier, is_fallback) };
                 if let OwnerId::Component(cid) = owner {
                     self.budgets.release_bytes(cid, actual_capacity as u64);
@@ -203,6 +213,11 @@ impl DefaultResourceManager {
     /// owned by `caller` until the last holder releases it, and only that call
     /// returns it to the pool.
     ///
+    /// The bytes written to the buffer are scrubbed before its memory is used
+    /// again. If some of them are still [lent](Self::lend_payload), the handle
+    /// is dead from here on all the same, and the memory is scrubbed and
+    /// returned when the last [`PayloadRef`] is dropped.
+    ///
     /// # WARM PATH
     pub fn release(&self, handle: BufferHandle, caller: OwnerId) -> error::Result<()> {
         let mut inner = self.inner.lock();
@@ -218,10 +233,7 @@ impl DefaultResourceManager {
         }
 
         // Extract info for cleanup (before removing from table)
-        let ptr = entry.buffer_ptr;
-        let alloc_size = entry.alloc_size;
-        let tier = entry.pool_tier;
-        let is_fallback = entry.flags.is_fallback;
+        let memory = BufferMemory::of(entry);
         let capacity = entry.payload_capacity;
         let flow_id = entry.flow_id;
         let resource_id = handle.resource_id();
@@ -244,13 +256,43 @@ impl DefaultResourceManager {
         // Drop the lock before pool operations
         drop(inner);
 
-        // Zero the payload and return to pool
-        unsafe {
-            buffer::zero_payload(ptr, capacity);
-            self.pools.release(ptr, alloc_size, tier, is_fallback);
-        }
+        // SAFETY: The entry held this reference, and is gone from the table.
+        unsafe { self.drop_memory_ref(memory) };
 
         Ok(())
+    }
+
+    /// Give up one reference to a buffer's memory. Giving up the last one
+    /// scrubs the bytes that were written and returns the memory to its pool,
+    /// or to the system allocator if that is where it came from.
+    ///
+    /// Scrubbing what was written, and not the whole capacity, is enough to
+    /// leave a pooled buffer as zero as it started: a payload only ever grows
+    /// from the start of the buffer, so nothing past it has been touched.
+    ///
+    /// # WARM PATH — once per buffer released and per payload given back.
+    ///
+    /// # Safety
+    /// The caller must hold a reference to `memory`, which this call takes
+    /// over, and must not use the memory afterwards.
+    #[inline]
+    pub(crate) unsafe fn drop_memory_ref(&self, memory: BufferMemory) {
+        // SAFETY: The caller holds a reference and gives it up here.
+        if !unsafe { buffer::drop_ref(memory.ptr) } {
+            return;
+        }
+        // SAFETY: That was the last reference, so nothing else is using the
+        // memory. `written` bytes of it were written, so they are in bounds,
+        // and the other values are the ones it was allocated with.
+        unsafe {
+            buffer::zero_payload(memory.ptr, memory.written);
+            self.pools.release(
+                memory.ptr,
+                memory.alloc_size,
+                memory.tier,
+                memory.is_fallback,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -364,12 +406,17 @@ impl DefaultResourceManager {
     // Payload Read / Write
     // -----------------------------------------------------------------------
 
-    /// Read payload bytes from a buffer. Records a copy event.
+    /// Read payload bytes into memory of the caller's own. Records a copy
+    /// event.
     ///
-    /// Returns a `Vec<u8>` containing the requested bytes. The copy from host
-    /// memory into the Vec is recorded in the copy ledger.
+    /// Returns a `Vec<u8>` containing the requested bytes. The copy from the
+    /// buffer into the Vec is recorded in the copy ledger.
     ///
-    /// # HOT PATH — but involves a copy (unavoidable per Wasm memory model).
+    /// Bytes on their way to a component do not need this stop:
+    /// [`lend_payload`](Self::lend_payload) lets them be copied into the
+    /// component's memory straight from the buffer.
+    ///
+    /// # WARM PATH — for a caller in the host that keeps the bytes.
     pub fn read_payload(
         &self,
         handle: BufferHandle,
@@ -380,43 +427,112 @@ impl DefaultResourceManager {
     ) -> error::Result<Vec<u8>> {
         let inner = self.inner.lock();
         let entry = inner.table.get(handle)?;
-
-        // Validate bounds
-        let end = offset as u64 + length as u64;
-        if end > entry.payload_len as u64 {
-            return Err(error::out_of_bounds(
-                handle,
-                offset as u64,
-                entry.payload_len as u64,
-            ));
-        }
+        Self::check_read_bounds(handle, entry, offset, length)?;
 
         // SAFETY: entry.buffer_ptr is valid, and we've validated the bounds
         // against payload_len. The buffer is either Owned or Borrowed (read access).
         let data = unsafe { buffer::read_payload(entry.buffer_ptr, offset, length) };
         let result = data.to_vec();
-
-        let resource_id = handle.resource_id();
-        let from = entry.owner.component_id().unwrap_or(ComponentId::new(0));
-        let to = ComponentId::new(0); // host is the intermediary
+        let owner = entry.owner;
 
         drop(inner);
 
-        // Record the copy
-        self.ledger.record_copy(
-            flow_id,
-            resource_id,
-            from,
-            to,
-            length as u64,
-            CopyReason::HostToComponent,
-            self.event_sink.as_ref(),
-        );
+        self.record_read(handle, owner, length, flow_id);
 
         Ok(result)
     }
 
+    /// Lend payload bytes to be copied into a component's memory. Records the
+    /// copy.
+    ///
+    /// The [`PayloadRef`] returned reads the bytes where they are, in the
+    /// buffer, so the copy recorded here — the one the caller is about to make
+    /// — is the only one the read costs.
+    ///
+    /// The bytes stay readable until the `PayloadRef` is dropped, even if the
+    /// buffer is [released](Self::release) or
+    /// [reclaimed](Self::reclaim_flow_buffers) first. Until then the buffer
+    /// cannot be written. It can be read, lent again, shared, and transferred.
+    ///
+    /// # Errors
+    /// - [`ResourceError::OutOfBounds`](torvyn_types::ResourceError::OutOfBounds)
+    ///   if the range reaches past the payload.
+    /// - A handle error if the buffer is stale.
+    ///
+    /// # HOT PATH — once per payload read by a component.
+    pub fn lend_payload(
+        self: &Arc<Self>,
+        handle: BufferHandle,
+        offset: u32,
+        length: u32,
+        flow_id: FlowId,
+    ) -> error::Result<PayloadRef> {
+        let inner = self.inner.lock();
+        let entry = inner.table.get(handle)?;
+        Self::check_read_bounds(handle, entry, offset, length)?;
+
+        // SAFETY: The table holds a reference for as long as the entry is in
+        // it, and references are only added here, under the table's lock.
+        if !unsafe { buffer::try_add_ref(entry.buffer_ptr) } {
+            return Err(error::borrows_outstanding(handle, u32::MAX));
+        }
+        // SAFETY: The reference just added is handed over. The range is within
+        // `payload_len`, all of which has been written, and `write_payload`
+        // refuses a buffer that has more references than the table's.
+        let lent =
+            unsafe { PayloadRef::new(Arc::clone(self), BufferMemory::of(entry), offset, length) };
+        let owner = entry.owner;
+
+        drop(inner);
+
+        self.record_read(handle, owner, length, flow_id);
+
+        Ok(lent)
+    }
+
+    /// Refuse a read that reaches past the end of the payload.
+    #[inline]
+    fn check_read_bounds(
+        handle: BufferHandle,
+        entry: &ResourceEntry,
+        offset: u32,
+        length: u32,
+    ) -> error::Result<()> {
+        let end = u64::from(offset) + u64::from(length);
+        if end > u64::from(entry.payload_len) {
+            return Err(error::out_of_bounds(
+                handle,
+                u64::from(offset),
+                u64::from(entry.payload_len),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record the copy a payload read makes.
+    #[inline]
+    fn record_read(&self, handle: BufferHandle, owner: OwnerId, length: u32, flow_id: FlowId) {
+        self.ledger.record_copy(
+            flow_id,
+            handle.resource_id(),
+            owner.component_id().unwrap_or(ComponentId::new(0)),
+            ComponentId::new(0), // host is the intermediary
+            u64::from(length),
+            CopyReason::HostToComponent,
+            self.event_sink.as_ref(),
+        );
+    }
+
     /// Write payload bytes to a buffer. Caller must be the owner.
+    ///
+    /// A write that starts past the end of the payload extends it, and the
+    /// bytes in between read as zero.
+    ///
+    /// # Errors
+    /// Besides a write that is not the caller's to make or does not fit, this
+    /// refuses a buffer that is borrowed, [shared](Self::share), or has bytes
+    /// [lent](Self::lend_payload) from it: everyone reading a buffer must go on
+    /// reading the same bytes.
     ///
     /// # HOT PATH — but involves a copy.
     pub fn write_payload(
@@ -449,6 +565,15 @@ impl DefaultResourceManager {
             return Err(error::shared_buffer(handle, entry.holders()));
         }
 
+        // Nor may bytes change while they are lent. No more can be lent until
+        // the write is done, because lending takes the lock this holds.
+        //
+        // SAFETY: The table holds a reference while the entry is in it.
+        let lent = unsafe { buffer::other_refs(entry.buffer_ptr) };
+        if lent > 0 {
+            return Err(error::borrows_outstanding(handle, lent));
+        }
+
         // Validate bounds
         let end = offset as u64 + data.len() as u64;
         if end > entry.payload_capacity as u64 {
@@ -459,8 +584,15 @@ impl DefaultResourceManager {
             ));
         }
 
-        // SAFETY: We've verified ownership, state, and bounds.
+        // SAFETY: We've verified ownership, state, and bounds, and that the
+        // table's is the only reference to the memory.
         unsafe {
+            // A gap between the payload and the write becomes part of the
+            // payload, so it has to hold something: nothing has written it,
+            // and a buffer no pool had to offer is not zeroed beforehand.
+            if offset > entry.payload_len {
+                buffer::zero_payload_range(entry.buffer_ptr, entry.payload_len, offset);
+            }
             buffer::write_payload(entry.buffer_ptr, offset, data);
         }
 
@@ -577,6 +709,7 @@ impl DefaultResourceManager {
     /// Force-reclaim all resources held by a component (crash cleanup).
     ///
     /// Per Doc 03, Section 3.4: enumerate, release borrows, reclaim owned.
+    /// As with [`Self::reclaim_flow_buffers`], lent bytes stay readable.
     ///
     /// # COLD PATH
     pub fn force_reclaim(&self, component: ComponentId) -> Vec<ResourceReclaimed> {
@@ -595,10 +728,7 @@ impl DefaultResourceManager {
                 let prev_state = entry.state;
                 let prev_owner = entry.owner;
                 let capacity = entry.payload_capacity;
-                let ptr = entry.buffer_ptr;
-                let alloc_size = entry.alloc_size;
-                let tier = entry.pool_tier;
-                let is_fallback = entry.flags.is_fallback;
+                let memory = BufferMemory::of(entry);
                 let flow_id = entry.flow_id;
 
                 // Clear borrows
@@ -613,18 +743,16 @@ impl DefaultResourceManager {
                         set.remove(&rid);
                     }
 
-                    // Return to pool
-                    unsafe {
-                        buffer::zero_payload(ptr, capacity);
-                        self.pools.release(ptr, alloc_size, tier, is_fallback);
-                    }
+                    // SAFETY: The entry held this reference, and is gone from
+                    // the table.
+                    unsafe { self.drop_memory_ref(memory) };
 
                     reclaimed.push(ResourceReclaimed {
                         resource_id: rid,
                         previous_state: prev_state,
                         previous_owner: prev_owner,
                         payload_capacity: capacity,
-                        returned_to_pool: !is_fallback,
+                        returned_to_pool: !memory.is_fallback,
                     });
                 }
             }
@@ -678,6 +806,10 @@ impl DefaultResourceManager {
     /// (the reactor's completion stats, and the end-to-end copy-accounting
     /// assertions) can still read the flow's totals.
     ///
+    /// Bytes [lent](Self::lend_payload) from a reclaimed buffer stay readable
+    /// until their [`PayloadRef`] is dropped, and only then does that buffer's
+    /// memory go back to its pool. The statistics count it here.
+    ///
     /// # COLD PATH — called once per flow when it reaches a terminal state.
     pub fn reclaim_flow_buffers(&self, flow_id: FlowId) -> FlowResourceStats {
         let mut inner = self.inner.lock();
@@ -693,10 +825,7 @@ impl DefaultResourceManager {
             let handle = BufferHandle::new(rid);
             if let Ok(entry) = inner.table.get_mut(handle) {
                 let capacity = entry.payload_capacity;
-                let ptr = entry.buffer_ptr;
-                let alloc_size = entry.alloc_size;
-                let tier = entry.pool_tier;
-                let is_fallback = entry.flags.is_fallback;
+                let memory = BufferMemory::of(entry);
 
                 // Clear any outstanding borrows
                 if entry.borrow_count > 0 {
@@ -714,12 +843,11 @@ impl DefaultResourceManager {
 
                 // Remove from table
                 if inner.table.remove(handle).is_ok() {
-                    unsafe {
-                        buffer::zero_payload(ptr, capacity);
-                        self.pools.release(ptr, alloc_size, tier, is_fallback);
-                    }
+                    // SAFETY: The entry held this reference, and is gone from
+                    // the table.
+                    unsafe { self.drop_memory_ref(memory) };
 
-                    if is_fallback {
+                    if memory.is_fallback {
                         stats.deallocated += 1;
                     } else {
                         stats.returned_to_pool += 1;
@@ -871,6 +999,202 @@ mod tests {
         assert_eq!(&data, b"hello world");
 
         mgr.release(handle, owner).unwrap();
+    }
+
+    // --- What is cleared, and when ---
+
+    /// Fill a buffer's whole capacity with `byte`, as though it held the
+    /// remains of an earlier payload, without the manager knowing.
+    fn dirty(mgr: &DefaultResourceManager, handle: BufferHandle, byte: u8) {
+        let inner = mgr.inner.lock();
+        let entry = inner.table.get(handle).expect("a live buffer");
+        let remains = vec![byte; entry.payload_capacity as usize];
+        // SAFETY: The entry keeps its memory alive, `remains` is as long as
+        // the payload region, and nothing else in the test is using it.
+        unsafe { buffer::write_payload(entry.buffer_ptr, 0, &remains) };
+    }
+
+    /// Where a live buffer's memory is, and how much payload it can hold.
+    fn memory_of(
+        mgr: &DefaultResourceManager,
+        handle: BufferHandle,
+    ) -> (std::ptr::NonNull<u8>, u32) {
+        let inner = mgr.inner.lock();
+        let entry = inner.table.get(handle).expect("a live buffer");
+        (entry.buffer_ptr, entry.payload_capacity)
+    }
+
+    /// Releasing a buffer clears the bytes written to it and no others.
+    ///
+    /// Clearing the whole capacity is what this replaces: for a payload a
+    /// little over 64 KiB, which takes a 1 MiB buffer, that came to fifteen
+    /// times the payload. Checked on each path that returns memory.
+    #[test]
+    fn returning_a_buffer_clears_what_was_written_and_nothing_else() {
+        type GiveBack = fn(&DefaultResourceManager, BufferHandle, ComponentId);
+        let ways: [(&str, GiveBack); 3] = [
+            ("release", |mgr, handle, owner| {
+                mgr.release(handle, OwnerId::Component(owner)).unwrap();
+            }),
+            ("force_reclaim", |mgr, _, owner| {
+                assert_eq!(mgr.force_reclaim(owner).len(), 1);
+            }),
+            ("reclaim_flow_buffers", |mgr, _, _| {
+                assert_eq!(mgr.reclaim_flow_buffers(FlowId::new(1)).returned_to_pool, 1);
+            }),
+        ];
+
+        for (way, give_back) in ways {
+            let mgr = test_manager();
+            let owner = ComponentId::new(1);
+            mgr.register_component(owner, None);
+            let handle = mgr
+                .allocate(OwnerId::Component(owner), 4096, FlowId::new(1))
+                .unwrap();
+            dirty(&mgr, handle, 0xEE);
+            mgr.write_payload(
+                handle,
+                OwnerId::Component(owner),
+                0,
+                &[0xAA; 1000],
+                FlowId::new(1),
+            )
+            .unwrap();
+            let (ptr, capacity) = memory_of(&mgr, handle);
+            assert_eq!(capacity, 4096);
+
+            give_back(&mgr, handle, owner);
+
+            // SAFETY: The memory belongs to a pool, which keeps it allocated
+            // for as long as `mgr` lives, and no buffer is using it now.
+            let memory = unsafe { buffer::read_payload(ptr, 0, capacity) };
+            assert!(memory[..1000].iter().all(|&b| b == 0), "{way}: scrubbed");
+            assert!(
+                memory[1000..].iter().all(|&b| b == 0xEE),
+                "{way}: bytes nobody wrote were cleared too"
+            );
+        }
+    }
+
+    /// Which is enough: a pooled buffer starts out zero and, whatever is
+    /// written to it, goes back zero.
+    #[test]
+    fn a_pooled_buffer_is_zero_again_after_any_sequence_of_writes() {
+        let writes: [&[(u32, usize)]; 6] = [
+            &[],
+            &[(0, 256)],
+            &[(0, 10), (10, 20), (5, 3)],
+            &[(200, 56)],
+            &[(100, 0)],
+            &[(40, 8), (100, 1), (0, 4)],
+        ];
+
+        for sequence in writes {
+            let mgr = test_manager();
+            let handle = mgr.allocate(OwnerId::Host, 256, FlowId::new(1)).unwrap();
+            let (ptr, capacity) = memory_of(&mgr, handle);
+            for &(offset, len) in sequence {
+                mgr.write_payload(
+                    handle,
+                    OwnerId::Host,
+                    offset,
+                    &vec![0xAA; len],
+                    FlowId::new(1),
+                )
+                .unwrap();
+            }
+            mgr.release(handle, OwnerId::Host).unwrap();
+
+            // SAFETY: As above: pooled memory that no buffer is using.
+            let memory = unsafe { buffer::read_payload(ptr, 0, capacity) };
+            assert!(memory.iter().all(|&b| b == 0), "after {sequence:?}");
+        }
+    }
+
+    /// Bytes nobody wrote become part of the payload when a write starts past
+    /// its end. They read as zero whatever the memory held before.
+    #[test]
+    fn a_gap_before_a_write_reads_as_zero() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        let handle = mgr.allocate(OwnerId::Host, 256, flow).unwrap();
+        dirty(&mgr, handle, 0xEE);
+
+        // A gap at the start, one in the middle, and one an empty write opens.
+        for (offset, data) in [(10, &[1u8; 5][..]), (20, &[2; 5]), (30, &[])] {
+            mgr.write_payload(handle, OwnerId::Host, offset, data, flow)
+                .unwrap();
+        }
+
+        let mut expected = [0u8; 30];
+        expected[10..15].fill(1);
+        expected[20..25].fill(2);
+        assert_eq!(
+            mgr.read_payload(handle, OwnerId::Host, 0, 30, flow)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(mgr.payload_len(handle).unwrap(), 30);
+
+        // Writing inside the payload opens no gap, and clears nothing.
+        mgr.write_payload(handle, OwnerId::Host, 12, &[3], flow)
+            .unwrap();
+        expected[12] = 3;
+        assert_eq!(
+            mgr.read_payload(handle, OwnerId::Host, 0, 30, flow)
+                .unwrap(),
+            expected
+        );
+    }
+
+    /// The same for a buffer no pool had to offer, whose memory is not zeroed
+    /// when it is allocated. Under Miri, reading any of it that was neither
+    /// written nor cleared is an error in itself.
+    #[test]
+    fn a_gap_in_a_fallback_buffer_reads_as_zero() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        let handle = mgr.allocate(OwnerId::Host, 70_000, flow).unwrap();
+        assert!(mgr.inspect(handle).unwrap().is_fallback);
+        dirty(&mgr, handle, 0xEE);
+
+        mgr.write_payload(handle, OwnerId::Host, 1_000, &[1; 8], flow)
+            .unwrap();
+
+        let payload = mgr
+            .read_payload(handle, OwnerId::Host, 0, 1_008, flow)
+            .unwrap();
+        assert!(payload[..1_000].iter().all(|&b| b == 0));
+        assert_eq!(payload[1_000..], [1; 8]);
+        mgr.release(handle, OwnerId::Host).unwrap();
+    }
+
+    /// A fallback buffer used from start to finish as a flow uses one. Nothing
+    /// dirties it first, so Miri sees its memory exactly as it was allocated.
+    #[test]
+    fn a_fallback_buffer_is_read_only_where_it_was_written() {
+        let mgr = test_manager();
+        let flow = FlowId::new(1);
+        let handle = mgr.allocate(OwnerId::Host, 70_000, flow).unwrap();
+
+        mgr.write_payload(handle, OwnerId::Host, 0, &[1; 64], flow)
+            .unwrap();
+        mgr.write_payload(handle, OwnerId::Host, 100, &[2; 64], flow)
+            .unwrap();
+
+        let mut expected = [0u8; 164];
+        expected[..64].fill(1);
+        expected[100..].fill(2);
+        assert_eq!(
+            mgr.read_payload(handle, OwnerId::Host, 0, 164, flow)
+                .unwrap(),
+            expected
+        );
+        assert!(mgr
+            .read_payload(handle, OwnerId::Host, 0, 165, flow)
+            .is_err());
+        mgr.release(handle, OwnerId::Host).unwrap();
+        assert_eq!(mgr.live_resource_count(), 0);
     }
 
     #[test]

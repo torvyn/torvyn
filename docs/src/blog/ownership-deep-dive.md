@@ -24,9 +24,9 @@ This ownership tracking enables three distinct transfer scenarios:
 
 **Handle pass-through (zero-copy in the payload path).** When a buffer moves from Component A to Component B and neither component needs to read or modify the payload, the transfer updates the ownership record in the resource table. The payload bytes do not move. This path is available for routing stages, metadata-only inspection, fan-out distribution, and any stage where the component operates on the element's metadata without touching the payload.
 
-**Payload read (one copy into consumer memory).** When Component B needs to read the payload, the resource manager copies the bytes from the host-managed buffer into Component B's linear memory. This is one copy, performed on demand, only when the component calls `buffer.read()`.
+**Payload read (one copy into consumer memory).** When Component B needs to read the payload, the bytes are copied from the host-managed buffer into Component B's linear memory. This is one copy, straight from one to the other, performed on demand, only when the component calls `buffer.read()`.
 
-**Payload write (one copy from producer memory).** When a component allocates a new buffer and writes output data, the resource manager copies the bytes from the component's linear memory into a host-managed buffer. Again, one copy, on demand.
+**Payload write (one copy from producer memory).** When a component allocates a new buffer and writes output data, the bytes are copied from the component's linear memory into a host-managed buffer. Again, one copy, on demand.
 
 The key insight is that many pipeline stages do not need to read every payload. Routing decisions, content-type checking, trace context propagation, policy evaluation based on metadata, priority assignment, and fan-out distribution can all operate on metadata alone. For these stages, the payload transfer is genuinely zero-copy.
 
@@ -34,9 +34,9 @@ The key insight is that many pipeline stages do not need to read every payload. 
 
 Torvyn does not ask you to trust that copies are minimal. It proves it.
 
-Every copy operation produces a `TransferRecord` with the timestamp, source and destination entities, byte count, copy reason (metadata marshaling, payload read, payload write, or host serialization), and the flow the copy belongs to.
+The resource manager records every payload copy as it is made: the flow and the buffer it belongs to, its byte count, and whether it was a read, into a component, or a write, out of one.
 
-These records aggregate into per-flow copy statistics: total payload bytes copied, total metadata bytes copied, copy count per component boundary, and a copy amplification ratio — the ratio of payload bytes copied to payload bytes produced. A metadata-routing pipeline should show a copy amplification ratio near 0.0. A transform-heavy pipeline should show a ratio near 1.0.
+These records aggregate into per-flow copy statistics: total payload bytes copied, the number of copies, how many were reads and how many writes, and a copy amplification ratio — the ratio of payload bytes copied to payload bytes produced. A metadata-routing pipeline should show a copy amplification ratio near 0.0. A transform-heavy pipeline should show a ratio near 1.0.
 
 The `torvyn bench` command reports these metrics. They are part of the standard output for every benchmark run.
 

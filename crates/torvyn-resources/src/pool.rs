@@ -372,6 +372,10 @@ impl BufferPoolSet {
     /// Falls back to the system allocator if the pool is exhausted.
     /// Returns `None` only on true OOM.
     ///
+    /// The payload of a fallback buffer is not initialized, so its bytes must
+    /// be written before they are read. A pooled buffer's are zero, as long as
+    /// each buffer released had the bytes written to it cleared.
+    ///
     /// # WARM PATH — called per buffer allocation.
     pub fn allocate(&self, min_capacity: u32) -> Option<(NonNull<u8>, usize, PoolTier, bool)> {
         let tier = PoolTier::for_capacity(min_capacity);
@@ -385,7 +389,7 @@ impl BufferPoolSet {
         // Pool exhausted — fall back to system allocator
         pool.fallback_count.fetch_add(1, Ordering::Relaxed);
         let capacity = tier.capacity().max(min_capacity);
-        let (ptr, alloc_size) = buffer::alloc_buffer(capacity)?;
+        let (ptr, alloc_size) = buffer::alloc_buffer_uninit(capacity)?;
         Some((ptr, alloc_size, tier, true))
     }
 

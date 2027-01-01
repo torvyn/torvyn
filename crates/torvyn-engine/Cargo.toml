@@ -42,6 +42,12 @@ tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# Components for the tests, encoded from core Wasm text and this workspace's own
+# WIT, so that running real guests needs no component toolchain. The version is
+# the one `wit-bindgen` already brings into the lock file.
+wit-component = { version = "0.244", features = ["dummy-module"] }
+wit-parser = "0.244"
+wat = "1"
 
 [lints]
 workspace = true
